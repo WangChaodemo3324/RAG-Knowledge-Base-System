@@ -102,6 +102,7 @@ def activate_version(session: Session, version_id: int) -> IndexVersion:
         current.is_active = False
         current.status = VERSION_STATUS_RETIRED
         current.retired_at = datetime.now(timezone.utc)
+        session.flush()
     version.is_active = True
     version.status = VERSION_STATUS_ACTIVE
     version.activated_at = datetime.now(timezone.utc)
@@ -129,6 +130,7 @@ def list_versions(session: Session) -> list[dict[str, Any]]:
             "status": version.status,
             "is_active": version.is_active,
             "embedding_model": version.embedding_model,
+            "external_search_ready": version.external_search_ready,
             "created_at": version.created_at.isoformat() if version.created_at else "",
             "activated_at": version.activated_at.isoformat() if version.activated_at else "",
         }
@@ -141,12 +143,16 @@ def list_versions(session: Session) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def start_task(session: Session, task_type: str, version_id: int | None = None) -> IndexTask:
+def lock_index_tasks(session: Session) -> None:
     # Transaction-scoped advisory lock closes the check-then-insert race between
     # concurrent workers; the committed `running` task row guards afterwards.
     locked = session.execute(select(func.pg_try_advisory_xact_lock(987654321))).scalar()
     if not locked:
         raise VersionError("Another indexing task holds the advisory lock")
+
+
+def start_task(session: Session, task_type: str, version_id: int | None = None) -> IndexTask:
+    lock_index_tasks(session)
     running = session.execute(
         select(IndexTask).where(IndexTask.status == TASK_RUNNING)
     ).scalars().all()
@@ -561,8 +567,8 @@ def list_documents(
     ).scalars().all()
     items: list[dict[str, Any]] = []
     for record in sorted(records, key=lambda r: r.file_name):
-        source_exists = False
-        if data_dir is not None:
+        source_exists = bool(record.source_object_key)
+        if not source_exists and data_dir is not None:
             source_exists = (data_dir / record.file_name).is_file()
         items.append(
             {

@@ -7,6 +7,20 @@ from typing import Any
 _MAX_SESSIONS = 200
 
 
+def _turn(question: str, answer: str, mode: str) -> dict[str, str]:
+    return {"question": question.strip()[:600], "answer": answer.strip()[:1200], "mode": mode}
+
+
+def _format_turns(turns: list[dict[str, str]]) -> str:
+    if not turns:
+        return ""
+    lines = [f"历史对话（最近 {len(turns)} 轮）："]
+    for index, turn in enumerate(turns, 1):
+        lines.append(f"{index}. 用户：{turn['question']}")
+        lines.append(f"{index}. 助手：{turn['answer']}")
+    return "\n".join(lines)
+
+
 class ShortTermMemory:
     def __init__(self, max_turns: int = 30, max_sessions: int = _MAX_SESSIONS) -> None:
         self.max_turns = max_turns
@@ -18,11 +32,7 @@ class ShortTermMemory:
         return (session_id or "default").strip() or "default"
 
     def add_turn(self, session_id: str | None, question: str, answer: str, mode: str) -> None:
-        turn = {
-            "question": question.strip()[:600],
-            "answer": answer.strip()[:1200],
-            "mode": mode,
-        }
+        turn = _turn(question, answer, mode)
         key = self._session_key(session_id)
         with self._lock:
             if key in self._sessions:
@@ -43,15 +53,7 @@ class ShortTermMemory:
             return list(self._sessions.get(key, [])[-context_window:])
 
     def format_history(self, session_id: str | None, context_window: int) -> str:
-        turns = self.get_turns(session_id, context_window)
-        if not turns:
-            return ""
-
-        lines = [f"历史对话（最近 {len(turns)} 轮）："]
-        for index, turn in enumerate(turns, 1):
-            lines.append(f"{index}. 用户：{turn['question']}")
-            lines.append(f"{index}. 助手：{turn['answer']}")
-        return "\n".join(lines)
+        return _format_turns(self.get_turns(session_id, context_window))
 
     def query_context(self, session_id: str | None, context_window: int, max_chars: int = 180) -> str:
         turns = self.get_turns(session_id, context_window)

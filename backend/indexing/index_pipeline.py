@@ -17,11 +17,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from backend.core.config import EXTERNAL_SEARCH_ENABLED
 from backend.db import session_scope
+from backend.db.models import VERSION_STATUS_RETIRED, DocumentIngestJob, DocumentRecord, IndexVersion
 from backend.indexing import pg_store
 from backend.indexing.chunk_metadata import (
     METADATA_SCHEMA_VERSION,
@@ -29,6 +33,10 @@ from backend.indexing.chunk_metadata import (
 )
 from backend.indexing.document_processor import DocumentProcessor
 from backend.indexing.embedding_provider import get_embedding
+from backend.indexing.external_search import indexes_for_generation, write_verified_batch
+from backend.knowledge.external_retrieval import backfill_snapshot
+from backend.knowledge.neo4j_graph import KnowledgeGraphError, get_knowledge_graph
+from backend.services.object_store import get_object_store
 
 _SCHEMA_VERSION = str(METADATA_SCHEMA_VERSION)
 
@@ -83,6 +91,23 @@ class IndexPipeline:
             return None
         return self.full_build(reason="bootstrap: no active index version")
 
+    def restore_retired_version(self, version_id: int) -> dict[str, Any]:
+        with _INDEX_LOCK, self._session() as session:
+            task = pg_store.start_task(session, "restore_version", version_id=None)
+            target = session.get(IndexVersion, version_id)
+            if target is None or target.status != VERSION_STATUS_RETIRED:
+                raise pg_store.VersionError("Only retained, retired versions can be restored")
+            pending = session.scalar(
+                select(DocumentIngestJob.id).where(DocumentIngestJob.status.in_(("queued", "running"))).limit(1)
+            )
+            if pending is not None:
+                raise pg_store.VersionError("Finish or cancel outstanding document jobs before restoring a version")
+            if not pg_store.version_stats(session, version_id)["child_count"] or pg_store.validate_version(session, version_id):
+                raise pg_store.VersionError("The retained version did not pass PostgreSQL validation")
+            version = pg_store.activate_version(session, version_id)
+            pg_store.finish_task(session, task.id, succeeded=True, message=f"restored {version.name}")
+            return {"version_id": version.id, "version": version.name, "external_search_ready": version.external_search_ready}
+
     def version_overview(self) -> dict[str, Any]:
         with self._session() as session:
             active = pg_store.get_active_version(session)
@@ -92,6 +117,8 @@ class IndexPipeline:
                     "id": active.id,
                     "name": active.name,
                     "embedding_model": active.embedding_model,
+                    "external_search_ready": active.external_search_ready,
+                    "content_revision": active.content_revision,
                     "metadata_schema_version": active.metadata_schema_version,
                     "chunk_settings": active.chunk_settings,
                     "activated_at": active.activated_at.isoformat() if active.activated_at else "",
@@ -135,11 +162,20 @@ class IndexPipeline:
                 if not existed:
                     pg_store.finish_task(session, task.id, succeeded=False, message="document not found")
                     raise DocumentNotFoundError(f"文档不在索引中: {file_name}")
+                session.execute(
+                    update(DocumentIngestJob)
+                    .where(
+                        DocumentIngestJob.file_name == file_name,
+                        DocumentIngestJob.status.in_(("queued", "running", "failed")),
+                    )
+                    .values(status="superseded", claim_token=None, lease_until=None)
+                )
                 moved = False
                 if source_path.is_file():
                     destination = trash_dir / file_name
                     source_path.replace(destination)  # atomic same-volume move
                     moved = True
+                version.content_revision += 1
                 pg_store.finish_task(session, task.id, succeeded=True, message=f"deleted {file_name}")
                 stats = pg_store.version_stats(session, version.id)
 
@@ -154,6 +190,25 @@ class IndexPipeline:
     def retry_document(self, file_name: str) -> dict[str, Any]:
         """Re-index a document that previously failed (or needs a refresh).
         Requires the source file to exist."""
+        with self._session() as session:
+            version = pg_store.get_active_version(session)
+            record = pg_store.get_document(session, version.id, file_name) if version else None
+            object_key = record.source_object_key if record else None
+            file_hash = record.file_hash if record else None
+        if object_key:
+            with TemporaryDirectory() as directory:
+                source_path = Path(directory) / file_name
+                get_object_store().download(object_key, source_path)
+                prepared = self.prepare_file(source_path)
+            if prepared["fingerprint"]["file_hash"] != file_hash:
+                raise IndexPipelineError("Document object hash no longer matches the source record")
+            with self._session() as session:
+                pg_store.lock_index_tasks(session)
+                version = pg_store.require_active_version(session)
+                record = pg_store.get_document(session, version.id, file_name)
+                if not record or record.source_object_key != object_key:
+                    raise pg_store.VersionError("Document source changed during retry")
+                return self.publish_prepared(session, file_name, prepared, True, object_key)
         source_path = self.processor.data_dir / file_name
         if not source_path.is_file():
             raise DocumentNotFoundError(f"源文件不存在，无法重试: {file_name}")
@@ -170,6 +225,14 @@ class IndexPipeline:
 
         with self._session() as session:
             task = pg_store.start_task(session, "full_rebuild")
+            active = pg_store.get_active_version(session)
+            cloud_sources = {
+                file_name: (object_key, file_hash)
+                for file_name, object_key, file_hash in session.execute(
+                    select(DocumentRecord.file_name, DocumentRecord.source_object_key, DocumentRecord.file_hash)
+                    .where(DocumentRecord.version_id == active.id, DocumentRecord.source_object_key.is_not(None))
+                )
+            } if active else {}
             version = pg_store.create_building_version(
                 session,
                 name=version_name,
@@ -184,10 +247,27 @@ class IndexPipeline:
         failed: list[dict[str, Any]] = []
         try:
             for file_path in self.processor.supported_files():
+                if file_path.name in cloud_sources:
+                    continue
                 try:
                     indexed.append(self._index_file_into_version(version_id, file_path, mode="full_rebuild", task_id=task_id))
+                except KnowledgeGraphError:
+                    raise
                 except Exception as exc:
                     failed.append({"filename": file_path.name, "error": str(exc)})
+            for file_name, (object_key, file_hash) in cloud_sources.items():
+                with TemporaryDirectory() as directory:
+                    file_path = Path(directory) / file_name
+                    get_object_store().download(object_key, file_path)
+                    indexed.append(self._index_file_into_version(
+                        version_id, file_path, mode="full_rebuild", task_id=task_id, object_key=object_key,
+                        expected_hash=file_hash,
+                    ))
+
+            if EXTERNAL_SEARCH_ENABLED:
+                if failed:
+                    raise IndexPipelineError("Cannot publish external search with missing documents")
+                self._build_external_indexes(version_id, task_id)
 
             with self._session() as session:
                 # an empty build must never replace a good active version —
@@ -205,6 +285,7 @@ class IndexPipeline:
                     version_id,
                     {item["file_name"]: item for item in indexed},
                 )
+                session.get(IndexVersion, version_id).external_search_ready = EXTERNAL_SEARCH_ENABLED
                 pg_store.activate_version(session, version_id)
                 pg_store.finish_task(
                     session,
@@ -226,7 +307,21 @@ class IndexPipeline:
             "indexed": indexed,
         }
 
-    def _index_file_into_version(self, version_id: int, file_path: Path, mode: str, task_id: int | None = None) -> dict[str, Any]:
+    def _build_external_indexes(self, version_id: int, task_id: int) -> None:
+        def heartbeat() -> None:
+            with self._session() as session:
+                pg_store.touch_task(session, task_id)
+
+        heartbeat()
+        with self._session() as session:
+            version = session.get(IndexVersion, version_id)
+            milvus, elasticsearch = indexes_for_generation(version.name, write=True)
+            backfill_snapshot(session, version_id, milvus, elasticsearch, version.embedding_dim, on_batch=heartbeat)
+
+    def _index_file_into_version(
+        self, version_id: int, file_path: Path, mode: str, task_id: int | None = None, object_key: str | None = None,
+        expected_hash: str | None = None,
+    ) -> dict[str, Any]:
         """Prepare + embed outside any DB transaction; write inside one transaction.
 
         Heartbeat before and after the (potentially slow) embed so concurrent
@@ -235,7 +330,9 @@ class IndexPipeline:
         if task_id is not None:
             with self._session() as session:
                 pg_store.touch_task(session, task_id)
-        prepared = self._prepare_file(file_path)
+        prepared = self.prepare_file(file_path)
+        if expected_hash is not None and prepared["fingerprint"]["file_hash"] != expected_hash:
+            raise IndexPipelineError("Document object hash no longer matches the source record")
         with self._session() as session:
             if task_id is not None:
                 pg_store.touch_task(session, task_id)
@@ -248,6 +345,7 @@ class IndexPipeline:
                 modified_at=prepared["fingerprint"]["modified_at"],
                 document_count=prepared["document_count"],
             )
+            record.source_object_key = object_key
             pg_store.delete_document_chunks(session, record)
             self._write_prepared(session, version_id, record, prepared)
         return {
@@ -263,42 +361,59 @@ class IndexPipeline:
     # ------------------------------------------------------------------
 
     def _incremental_locked(self, file_path: Path, replace_existing: bool) -> dict[str, Any]:
-        prepared = self._prepare_file(file_path)
+        prepared = self.prepare_file(file_path)
+        with self._session() as session:
+            return self.publish_prepared(session, file_path.name, prepared, replace_existing)
+
+    def publish_prepared(
+        self, session: Session, file_name: str, prepared: dict[str, Any], replace_existing: bool,
+        object_key: str | None = None,
+    ) -> dict[str, Any]:
         # The task row, the old-chunk deletion and the new-chunk insertion all
         # commit (or roll back) together: a crash leaves no stale task and the
         # document keeps its previous chunks.
-        with self._session() as session:
-            version = pg_store.require_active_version(session)
-            task = pg_store.start_task(session, "incremental", version_id=version.id)
+        pg_store.lock_index_tasks(session)
+        version = pg_store.require_active_version(session)
+        task = pg_store.start_task(session, "incremental", version_id=version.id)
 
-            existing = pg_store.get_document(session, version.id, file_path.name)
-            if existing is not None and existing.status == "indexed":
-                unchanged = (
-                    existing.file_hash == prepared["fingerprint"]["file_hash"]
-                    and existing.chunk_count == prepared["children_rowcount"]
-                    and version.chunk_settings == self.processor.chunk_settings()
-                )
-                if unchanged and replace_existing:
-                    pg_store.finish_task(session, task.id, succeeded=True, message="unchanged, skipped")
-                    return {"file_name": file_path.name, "status": "skipped"}
-
-            record = pg_store.upsert_document(
-                session,
-                version_id=version.id,
-                file_name=file_path.name,
-                file_hash=prepared["fingerprint"]["file_hash"],
-                file_size=prepared["fingerprint"]["file_size"],
-                modified_at=prepared["fingerprint"]["modified_at"],
-                document_count=prepared["document_count"],
+        existing = pg_store.get_document(session, version.id, file_name)
+        if existing is not None and existing.status == "indexed":
+            unchanged = (
+                existing.file_hash == prepared["fingerprint"]["file_hash"]
+                and existing.chunk_count == prepared["children_rowcount"]
+                and version.chunk_settings == self.processor.chunk_settings()
             )
-            pg_store.delete_document_chunks(session, record)
-            self._write_prepared(session, version.id, record, prepared)
-            pg_store.finish_task(session, task.id, succeeded=True, message="incremental swap committed")
-            stats = pg_store.version_stats(session, version.id)
-            snapshot = pg_store.documents_snapshot(session, version.id)
+            if unchanged and replace_existing:
+                if object_key is not None:
+                    existing.source_object_key = object_key
+                pg_store.finish_task(session, task.id, succeeded=True, message="unchanged, skipped")
+                return {"file_name": file_name, "status": "skipped"}
+
+        if version.external_search_ready:
+            if EXTERNAL_SEARCH_ENABLED:
+                self._write_external_document(version, file_name, prepared)
+            else:
+                version.external_search_ready = False
+
+        record = pg_store.upsert_document(
+            session,
+            version_id=version.id,
+            file_name=file_name,
+            file_hash=prepared["fingerprint"]["file_hash"],
+            file_size=prepared["fingerprint"]["file_size"],
+            modified_at=prepared["fingerprint"]["modified_at"],
+            document_count=prepared["document_count"],
+        )
+        record.source_object_key = object_key
+        pg_store.delete_document_chunks(session, record)
+        self._write_prepared(session, version.id, record, prepared)
+        version.content_revision += 1
+        pg_store.finish_task(session, task.id, succeeded=True, message="incremental swap committed")
+        stats = pg_store.version_stats(session, version.id)
+        snapshot = pg_store.documents_snapshot(session, version.id)
 
         return {
-            "file_name": file_path.name,
+            "file_name": file_name,
             "status": "indexed",
             "parent_count": prepared["parents_rowcount"],
             "chunk_count": prepared["children_rowcount"],
@@ -306,11 +421,26 @@ class IndexPipeline:
             "documents": snapshot,
         }
 
+    def _write_external_document(self, version: IndexVersion, file_name: str, prepared: dict[str, Any]) -> None:
+        if version.chunk_settings != prepared["chunk_settings"] or (
+            version.embedding_model != getattr(self.embedding, "model_name", "unknown")
+        ):
+            raise pg_store.VersionError("Embedding or chunk settings changed. Rebuild the index before updating documents.")
+        milvus, elasticsearch = indexes_for_generation(version.name, write=True)
+        children = prepared["child_rows"]
+        for start in range(0, len(children), 128):
+            rows = [
+                {"child_id": child["child_id"], "file_name": file_name, "content": child["content"],
+                 "embedding": [float(value) for value in child["embedding"]]}
+                for child in children[start:start + 128]
+            ]
+            write_verified_batch(milvus, elasticsearch, rows)
+
     # ------------------------------------------------------------------
     # Shared helpers
     # ------------------------------------------------------------------
 
-    def _prepare_file(self, file_path: Path) -> dict[str, Any]:
+    def prepare_file(self, file_path: Path) -> dict[str, Any]:
         file_path = file_path.resolve()
         fingerprint = self.processor.fingerprint(file_path)
         documents = self.processor.load_file(file_path)
@@ -376,6 +506,9 @@ class IndexPipeline:
             parents=prepared["parent_rows"],
             children=prepared["child_rows"],
         )
+        graph = get_knowledge_graph()
+        if graph is not None:
+            graph.index_file(version_id, record.file_name, prepared["child_rows"])
 
     def _cross_check_problems(
         self,

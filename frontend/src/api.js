@@ -107,6 +107,13 @@ export async function uploadDocumentsBatch(files) {
   return data;
 }
 
+export async function fetchIngestJob(id) {
+  const response = await fetch(`/documents/ingest-jobs/${encodeURIComponent(id)}`);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || `任务查询失败：${response.status}`);
+  return data;
+}
+
 export async function rebuildKnowledgeBaseIndex() {
   const response = await fetch("/knowledge-base/rebuild", { method: "POST" });
   const data = await response.json();

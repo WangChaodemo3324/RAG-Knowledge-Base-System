@@ -25,6 +25,14 @@ def _load_env_file() -> None:
 _load_env_file()
 
 DATA_DIR = Path(os.getenv("RAG_DATA_DIR", str(BASE_DIR / "resource data")))
+ASYNC_INGEST_ENABLED = os.getenv("RAG_ASYNC_INGEST", "false").strip().lower() == "true"
+EXTERNAL_SEARCH_ENABLED = os.getenv("RAG_EXTERNAL_SEARCH", "false").strip().lower() == "true"
+REDIS_URL = os.getenv("RAG_REDIS_URL", "").strip()
+REDIS_SESSION_TTL_SECONDS = int(os.getenv("RAG_REDIS_SESSION_TTL_SECONDS", "86400"))
+LANGGRAPH_ENABLED = os.getenv("RAG_LANGGRAPH", "false").strip().lower() == "true"
+EVIDENCE_TOKEN_BUDGET = int(os.getenv("RAG_EVIDENCE_TOKEN_BUDGET", "0"))
+GENERATION_TOKENIZER_JSON = os.getenv("RAG_GENERATION_TOKENIZER_JSON", "").strip()
+NEO4J_URI = os.getenv("RAG_NEO4J_URI", "").strip()
 DATABASE_URL = os.getenv("RAG_DATABASE_URL", "postgresql+psycopg://rag:rag@127.0.0.1:5433/rag")
 DB_POOL_SIZE = int(os.getenv("RAG_DB_POOL_SIZE", "5"))
 DB_MAX_OVERFLOW = int(os.getenv("RAG_DB_MAX_OVERFLOW", "5"))

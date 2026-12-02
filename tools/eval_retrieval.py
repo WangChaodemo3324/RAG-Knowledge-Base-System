@@ -20,9 +20,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import httpx  # noqa: F401  (kept for parity with other eval tools)
-from fastapi.testclient import TestClient
-
-from backend.main import app
 
 # (category, question, expected_sources) — 无答案: expected_sources 为空列表
 CASES = [
@@ -89,6 +86,10 @@ def evaluate(category: str, sources: list[str], expected_list: list[str], top_k:
 
 
 def main() -> None:
+    from fastapi.testclient import TestClient
+
+    from backend.main import app
+
     with TestClient(app) as client:
         rows: dict[str, list[dict]] = {name: [] for name in ENDPOINTS}
         for endpoint, (path, top_k) in ENDPOINTS.items():

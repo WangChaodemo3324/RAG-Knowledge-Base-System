@@ -1,0 +1,23 @@
+# Enable external publication for the API and Kafka worker in the local stack.
+# Combine with the base, search and ingest Compose files.
+x-external-env: &external-env
+  RAG_EXTERNAL_SEARCH: "true"
+  RAG_MILVUS_URL: http://milvus:19530
+  RAG_ELASTICSEARCH_URL: http://elasticsearch:9200
+
+x-external-dependencies: &external-dependencies
+  milvus:
+    condition: service_healthy
+  elasticsearch:
+    condition: service_healthy
+
+services:
+  api:
+    environment: *external-env
+    depends_on: *external-dependencies
+    networks: [default, search]
+
+  ingest-worker:
+    environment: *external-env
+    depends_on: *external-dependencies
+    networks: [default, search]

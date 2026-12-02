@@ -18,6 +18,7 @@ def doc_to_source(item: Any, index: int) -> dict[str, Any]:
         "chunk_id": metadata.get("chunk_id", ""),
         "parent_id": item.get("parent_id", ""),
         "retrieval_level": item.get("retrieval_level", ""),
+        "retrieval_engine": metadata.get("retrieval_engine", ""),
         "matched_child_id": metadata.get("matched_child_id", ""),
         "matched_child_preview": metadata.get("matched_child_preview", ""),
         "retrieval_mode": metadata.get("retrieval_mode", ""),

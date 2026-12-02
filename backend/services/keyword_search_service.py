@@ -7,10 +7,8 @@ from typing import Any
 
 import jieba
 from rank_bm25 import BM25Okapi
-from sqlalchemy import func, select
 
 from backend.db import session_scope
-from backend.db.models import ChildChunk
 from backend.indexing import pg_store
 
 _SIGNATURE_CHECK_TTL_SECONDS = 1.5
@@ -19,15 +17,15 @@ _SIGNATURE_CHECK_TTL_SECONDS = 1.5
 class KeywordSearchService:
     """BM25 keyword retrieval over the ACTIVE index version's child chunks.
 
-    The corpus is rebuilt in memory whenever the (version_id, child_count)
-    signature changes, so keyword and vector retrieval always read the same
-    committed version snapshot. Signature checks are rate-limited (TTL) to
-    avoid two queries per search on a hot path.
+    The corpus is rebuilt when the active version or content revision changes.
+    Checks are rate-limited, so another process's writes can take up to one
+    check interval to become visible here.
     """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._version_id: int | None = None
+        self._content_revision = -1
         self._child_count: int = -1
         self.children: list[dict[str, Any]] = []
         self.bm25: BM25Okapi | None = None
@@ -79,39 +77,24 @@ class KeywordSearchService:
             return results
 
     def ensure_loaded(self) -> None:
-        now = time.monotonic()
-        if now - self._last_check < _SIGNATURE_CHECK_TTL_SECONDS:
-            return
-        signature = self._active_signature()
         with self._lock:
-            self._last_check = time.monotonic()
-            if signature == (self._version_id, self._child_count):
-                return
-            version_id, _count = signature
-            if version_id is None:
-                self.children = []
-                self.bm25 = None
-                self._version_id = None
-                self._child_count = 0
+            if time.monotonic() - self._last_check < _SIGNATURE_CHECK_TTL_SECONDS:
                 return
             with session_scope() as session:
-                corpus = pg_store.load_children_for_bm25(session, version_id)
+                session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                active = pg_store.get_active_version(session)
+                version_id, revision = (active.id, active.content_revision) if active else (None, 0)
+                if (version_id, revision) == (self._version_id, self._content_revision):
+                    self._last_check = time.monotonic()
+                    return
+                corpus = pg_store.load_children_for_bm25(session, version_id) if version_id is not None else []
+            bm25 = BM25Okapi([self.tokenize(str(item.get("content") or "")) for item in corpus]) if corpus else None
             self.children = corpus
-            self.bm25 = BM25Okapi([self.tokenize(str(item.get("content") or "")) for item in corpus]) if corpus else None
+            self.bm25 = bm25
             self._version_id = version_id
+            self._content_revision = revision
             self._child_count = len(corpus)
-
-    def _active_signature(self) -> tuple[int | None, int]:
-        with session_scope() as session:
-            active = pg_store.get_active_version(session)
-            if active is None:
-                return None, 0
-            count = session.execute(
-                select(func.count())
-                .select_from(ChildChunk)
-                .where(ChildChunk.version_id == active.id)
-            ).scalar_one()
-            return active.id, int(count)
+            self._last_check = time.monotonic()
 
     def tokenize(self, text: str) -> list[str]:
         tokens = jieba.lcut(str(text), cut_all=False)

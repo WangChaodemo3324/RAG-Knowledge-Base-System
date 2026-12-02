@@ -5,16 +5,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
-from starlette.concurrency import run_in_threadpool as await_to_thread
 
 from backend.core import metrics as app_metrics
 from backend.core.auth import require_admin
-from backend.core.config import CORS_ORIGINS
+from backend.core.config import ASYNC_INGEST_ENABLED, CORS_ORIGINS
 from backend.core.logging import configure_logging, get_logger, request_id_var
 from backend.core.rate_limit import check_rate_limit
 from backend.db import engine
@@ -27,6 +26,7 @@ from backend.schemas import (
     RerankSearchRequest,
     SearchRequest,
 )
+from backend.services.document_ingest import job_status, queue_upload, retry_failed_job
 from backend.services.document_service import DocumentUploadError
 from backend.services.rag_service import get_rag_service
 
@@ -50,6 +50,7 @@ app.add_middleware(
 
 _ADMIN_PATHS = {
     "/documents/upload",
+    "/documents/upload-batch",
     "/knowledge-base/rebuild",
     "/index/prune",
     "/memory/clear",
@@ -158,13 +159,28 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/documents/upload-batch", dependencies=[Depends(require_admin)])
-async def upload_documents_batch(files: list[UploadFile] = File(..., description="批量上传 .pdf/.md/.txt 文档")) -> dict[str, Any]:
+@app.post("/documents/upload-batch", dependencies=[Depends(require_admin)], responses={202: {"description": "入库任务已提交"}})
+async def upload_documents_batch(
+    response: Response, files: list[UploadFile] = File(..., description="批量上传 .pdf/.md/.txt 文档"),
+) -> dict[str, Any]:
     """Batch upload: each file is saved and indexed independently; per-file
     failures (bad extension, parse error, size limit) never abort the batch."""
-    service = get_rag_service()
     try:
-        return await service.upload_documents_batch(files)
+        if ASYNC_INGEST_ENABLED:
+            results = []
+            for file in files:
+                try:
+                    results.append(await queue_upload(file))
+                except DocumentUploadError as exc:
+                    results.append({"filename": file.filename, "status": "rejected", "error": exc.message})
+            queued = sum(item["status"] == "queued" for item in results)
+            if queued:
+                response.status_code = 202
+            return {
+                "results": results, "total": len(results),
+                "summary": {"queued": queued, "indexed": 0, "skipped": 0, "failed": len(results) - queued},
+            }
+        return await get_rag_service().upload_documents_batch(files)
     except DocumentUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except VersionError as exc:
@@ -215,7 +231,7 @@ def prune_index_versions() -> dict[str, Any]:
     is never touched). Helps bound storage growth on frequent rebuilds."""
     service = get_rag_service()
     try:
-        return await_to_thread(service.knowledge_base.prune_retired_versions)
+        return service.prune_retired_versions()
     except Exception as exc:
         logger.exception("prune failed")
         raise HTTPException(status_code=500, detail="清理历史版本失败") from exc
@@ -236,23 +252,55 @@ def index_versions() -> dict[str, Any]:
     return service.knowledge_base.info()
 
 
+@app.post("/index/versions/{version_id}/restore", dependencies=[Depends(require_admin)])
+def restore_index_version(version_id: int) -> dict[str, Any]:
+    try:
+        return get_rag_service().knowledge_base.pipeline.restore_retired_version(version_id)
+    except VersionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/info")
 def info() -> dict[str, Any]:
     service = get_rag_service()
     return service.info()
 
 
-@app.post("/documents/upload", dependencies=[Depends(require_admin)])
-async def upload_document(file: UploadFile = File(..., description="上传 .pdf/.md/.txt 文档")) -> dict[str, Any]:
-    service = get_rag_service()
+@app.post("/documents/upload", dependencies=[Depends(require_admin)], responses={202: {"description": "入库任务已提交"}})
+async def upload_document(
+    response: Response, file: UploadFile = File(..., description="上传 .pdf/.md/.txt 文档"),
+) -> dict[str, Any]:
     try:
-        return await service.upload_document(file)
+        if ASYNC_INGEST_ENABLED:
+            result = await queue_upload(file)
+            response.status_code = 202
+            return result
+        return await get_rag_service().upload_document(file)
     except VersionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DocumentUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail="上传并增量入库失败") from exc
+
+
+@app.get("/documents/ingest-jobs/{job_id}", dependencies=[Depends(require_admin)])
+def get_ingest_job(job_id: int) -> dict[str, Any]:
+    result = job_status(job_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="入库任务不存在")
+    return result
+
+
+@app.post("/documents/ingest-jobs/{job_id}/retry", dependencies=[Depends(require_admin)], status_code=202)
+def retry_ingest_job(job_id: int) -> dict[str, Any]:
+    try:
+        result = retry_failed_job(job_id)
+    except VersionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="入库任务不存在")
+    return result
 
 
 @app.post("/knowledge-base/rebuild", dependencies=[Depends(require_admin)])

@@ -7,6 +7,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from backend.core.llm_client import build_llm
+from backend.knowledge.evidence_context import assemble_evidence
 from backend.knowledge.knowledge_base import KnowledgeBase
 from backend.knowledge.source_utils import source_content
 from backend.services.memory_store import ShortTermMemory
@@ -31,6 +32,7 @@ class QAService:
         self.hybrid_search = hybrid_search
         self.rerank = rerank
         self.web_search_tool = web_search_tool or WebSearchTool()
+        self.query_workflow = None
 
     def _ensure_api_key(self) -> None:
         if not self.config["api_key"]:
@@ -76,6 +78,14 @@ class QAService:
         reranked_children = self.rerank.rerank(search_query, candidates, top_k=rerank_top_k)
         return self.knowledge_base.expand_child_candidates(reranked_children, top_k=top_k)
 
+    def _question_sources(
+        self, question: str, history: str, top_k: int, retrieval_mode: str, file_name: str,
+    ) -> list[dict[str, Any]]:
+        if self.query_workflow is not None:
+            return self.query_workflow.search(question, history, top_k, retrieval_mode, file_name)
+        search_query = f"{history}\n当前问题：{question}" if history else question
+        return self._retrieve_sources(search_query, top_k, retrieval_mode, file_name)
+
     def chat(
         self,
         question: str,
@@ -91,19 +101,13 @@ class QAService:
         self._ensure_api_key()
 
         history = self.memory.format_history(session_id, context_window) if use_memory else ""
-        search_query = f"{history}\n当前问题：{question}" if history else question
         if precomputed_sources is not None:
             # orchestrator already retrieved (evidence check) — reuse instead of
             # running embedding + RRF + rerank a second time
             sources = precomputed_sources
         else:
-            sources = self._retrieve_sources(
-                search_query,
-                top_k=top_k,
-                retrieval_mode=retrieval_mode,
-                file_name=file_name,
-            )
-        context = "\n\n".join(f"[{source['index']}] {source['content']}" for source in sources)
+            sources = self._question_sources(question, history, top_k, retrieval_mode, file_name)
+        sources, context = assemble_evidence(sources)
         llm = build_llm(self.config, reasoning=reasoning, timeout=90 if reasoning else 60)
         reasoning_instruction = (
             "请先在内部检查资料是否足以支持结论，不要输出思考过程；最终答案要明确结论、依据和资料不足处。"
@@ -162,17 +166,11 @@ class QAService:
         self._ensure_api_key()
 
         history = self.memory.format_history(session_id, context_window) if use_memory else ""
-        search_query = f"{history}\n当前问题：{question}" if history else question
         if precomputed_sources is not None:
             sources = precomputed_sources
         else:
-            sources = self._retrieve_sources(
-                search_query,
-                top_k=top_k,
-                retrieval_mode=retrieval_mode,
-                file_name=file_name,
-            )
-        context = "\n\n".join(f"[{source['index']}] {source['content']}" for source in sources)
+            sources = self._question_sources(question, history, top_k, retrieval_mode, file_name)
+        sources, context = assemble_evidence(sources)
         llm = build_llm(self.config, reasoning=reasoning, timeout=90 if reasoning else 60)
         reasoning_instruction = (
             "请先在内部检查资料是否足以支持结论，不要输出思考过程；最终答案要明确结论、依据和资料不足处。"

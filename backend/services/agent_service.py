@@ -115,52 +115,66 @@ class ReactAgentService:
 
         for step in range(1, max_steps + 1):
             decision = self._choose_action(question, sources, history, step, max_steps)
-            action = decision["action"]
-            query = decision["query"]
-
-            if action == "finish":
-                trace.append(
-                    {
-                        "step": step,
-                        "action": action,
-                        "query": "",
-                        "reason": decision.get("reason") or "已有资料，进入最终回答。",
-                        "summary": f"累计 {len(sources)} 条资料。",
-                    }
-                )
+            self._perform_action(decision, step, top_k, sources, trace)
+            if decision["action"] == "finish":
                 break
+        return self._answer(question, history, sources, trace, reasoning, session_id, use_memory, context_window)
 
-            tool_result: dict[str, Any] | None = None
-            if action == "web_search":
-                tool_result = self.web_search_tool.run_with_trace(query, max_results=top_k, fetch_pages=False)
-                results = tool_result["results"]
-            else:
-                results = self.knowledge_base.search(query, top_k=top_k)
+    def _perform_action(
+        self, decision: dict[str, str], step: int, top_k: int,
+        sources: list[dict[str, Any]], trace: list[dict[str, Any]],
+    ) -> None:
+        action = decision["action"]
+        query = decision["query"]
 
-            added = self._add_sources(sources, results, action, query)
-            summary = f"找到 {len(results)} 条，新增 {len(added)} 条。"
-            if tool_result:
-                summary = (
-                    f"{tool_result.get('provider')} {tool_result.get('status')}，"
-                    f"找到 {len(results)} 条，新增 {len(added)} 条，用时 {tool_result.get('duration_ms')}ms。"
-                )
+        if action == "finish":
             trace.append(
                 {
                     "step": step,
                     "action": action,
-                    "query": query,
-                    "reason": decision.get("reason") or "",
-                    "summary": summary,
-                    "provider": tool_result.get("provider") if tool_result else "",
-                    "fallback_from": tool_result.get("fallback_from") if tool_result else "",
-                    "result_count": tool_result.get("result_count") if tool_result else len(results),
-                    "duration_ms": tool_result.get("duration_ms") if tool_result else "",
-                    "retry_count": tool_result.get("retry_count") if tool_result else 0,
-                    "status": tool_result.get("status") if tool_result else "",
-                    "errors": tool_result.get("errors") if tool_result else [],
+                    "query": "",
+                    "reason": decision.get("reason") or "已有资料，进入最终回答。",
+                    "summary": f"累计 {len(sources)} 条资料。",
                 }
             )
+            return
 
+        tool_result: dict[str, Any] | None = None
+        if action == "web_search":
+            tool_result = self.web_search_tool.run_with_trace(query, max_results=top_k, fetch_pages=False)
+            results = tool_result["results"]
+        else:
+            results = self.knowledge_base.search(query, top_k=top_k)
+
+        added = self._add_sources(sources, results, action, query)
+        summary = f"找到 {len(results)} 条，新增 {len(added)} 条。"
+        if tool_result:
+            summary = (
+                f"{tool_result.get('provider')} {tool_result.get('status')}，"
+                f"找到 {len(results)} 条，新增 {len(added)} 条，用时 {tool_result.get('duration_ms')}ms。"
+            )
+        trace.append(
+            {
+                "step": step,
+                "action": action,
+                "query": query,
+                "reason": decision.get("reason") or "",
+                "summary": summary,
+                "provider": tool_result.get("provider") if tool_result else "",
+                "fallback_from": tool_result.get("fallback_from") if tool_result else "",
+                "result_count": tool_result.get("result_count") if tool_result else len(results),
+                "duration_ms": tool_result.get("duration_ms") if tool_result else "",
+                "retry_count": tool_result.get("retry_count") if tool_result else 0,
+                "status": tool_result.get("status") if tool_result else "",
+                "errors": tool_result.get("errors") if tool_result else [],
+            }
+        )
+
+
+    def _answer(
+        self, question: str, history: str, sources: list[dict[str, Any]], trace: list[dict[str, Any]],
+        reasoning: bool, session_id: str, use_memory: bool, context_window: int,
+    ) -> dict[str, Any]:
         llm = build_llm(self.config, reasoning=reasoning, timeout=150 if reasoning else 120)
         response = llm.invoke(
             [

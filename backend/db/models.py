@@ -55,6 +55,8 @@ class IndexVersion(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
     embedding_model: Mapped[str] = mapped_column(String(200))
     embedding_dim: Mapped[int] = mapped_column(Integer, default=EMBEDDING_DIM)
+    content_revision: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    external_search_ready: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     metadata_schema_version: Mapped[str] = mapped_column(String(40), default="")
     chunk_settings: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     source_manifest: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
@@ -73,6 +75,7 @@ class DocumentRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     version_id: Mapped[int] = mapped_column(ForeignKey("index_versions.id", ondelete="CASCADE"), index=True)
     file_name: Mapped[str] = mapped_column(String(500))
+    source_object_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     file_hash: Mapped[str] = mapped_column(String(64))
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     modified_at: Mapped[str] = mapped_column(String(64), default="")
@@ -82,6 +85,27 @@ class DocumentRecord(Base):
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
     indexed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DocumentIngestJob(Base):
+    __tablename__ = "document_ingest_jobs"
+    __table_args__ = (
+        Index("ix_ingest_jobs_dispatch", "status", "available_at", "dispatched_at"),
+        Index("ix_ingest_jobs_document", "file_name", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    object_key: Mapped[str] = mapped_column(String(255), unique=True)
+    file_name: Mapped[str] = mapped_column(String(500))
+    file_hash: Mapped[str] = mapped_column(String(64))
+    file_size: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+    error: Mapped[str] = mapped_column(Text, default="")
 
 
 class ParentChunk(Base):

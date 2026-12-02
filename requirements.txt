@@ -4,6 +4,7 @@ langchain-community==0.3.31
 langchain-core==0.3.83
 langchain-openai==0.3.35
 langchain-text-splitters==0.3.11
+langgraph==0.6.11
 
 # 向量库与嵌入
 sentence-transformers==5.1.2
@@ -16,6 +17,12 @@ sqlalchemy==2.0.44
 alembic==1.16.5
 pgvector==0.4.1
 psycopg[binary]==3.2.10
+
+# Object storage and asynchronous indexing
+boto3==1.44.12
+confluent-kafka==2.16.1
+redis==6.4.0
+neo4j==5.28.2
 
 # 模型与推理
 torch==2.8.0

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from backend.core.config import EXTERNAL_SEARCH_ENABLED
 from backend.knowledge.knowledge_base import KnowledgeBase
 from backend.services.keyword_search_service import KeywordSearchService
 
@@ -22,12 +23,28 @@ class HybridSearchService:
         rrf_k: int = 60,
         file_name: str = "",
     ) -> list[dict[str, Any]]:
+        if EXTERNAL_SEARCH_ENABLED:
+            candidates = self.knowledge_base.external_hybrid_candidates(
+                query, top_k, vector_top_k, keyword_top_k, rrf_k, file_name,
+            )
+            if candidates is not None:
+                return candidates
         vector_candidates = self._vector_candidates(query, vector_top_k, file_name=file_name)
         keyword_candidates = self.keyword_search.search(query, keyword_top_k, file_name=file_name)
+        return self.fuse(vector_candidates, keyword_candidates, top_k, rrf_k)
+
+    @classmethod
+    def fuse(
+        cls,
+        vector_candidates: list[dict[str, Any]],
+        keyword_candidates: list[dict[str, Any]],
+        top_k: int,
+        rrf_k: int = 60,
+    ) -> list[dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}
 
-        self._add_ranked_candidates(merged, vector_candidates, "vector", rrf_k)
-        self._add_ranked_candidates(merged, keyword_candidates, "bm25", rrf_k)
+        cls._add_ranked_candidates(merged, vector_candidates, "vector", rrf_k)
+        cls._add_ranked_candidates(merged, keyword_candidates, "bm25", rrf_k)
 
         results = sorted(merged.values(), key=lambda item: item["rrf_score"], reverse=True)[:top_k]
         for rank, item in enumerate(results, start=1):
@@ -41,8 +58,9 @@ class HybridSearchService:
             candidate["rank"] = rank
         return candidates
 
+    @classmethod
     def _add_ranked_candidates(
-        self,
+        cls,
         merged: dict[str, dict[str, Any]],
         candidates: list[dict[str, Any]],
         retriever: str,
@@ -52,7 +70,9 @@ class HybridSearchService:
             child_id = str(candidate.get("child_id") or "")
             if not child_id:
                 continue
-            item = merged.setdefault(child_id, self._base_candidate(candidate))
+            if child_id not in merged:
+                merged[child_id] = cls._base_candidate(candidate)
+            item = merged[child_id]
             item["rrf_score"] += 1.0 / (rrf_k + rank)
             item[f"{retriever}_rank"] = rank
             if "retrievers" not in item:
@@ -61,7 +81,8 @@ class HybridSearchService:
             if retriever == "bm25":
                 item["bm25_score"] = float(candidate.get("score") or 0.0)
 
-    def _base_candidate(self, candidate: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _base_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         return {
             "rank": 0,
             "rrf_score": 0.0,

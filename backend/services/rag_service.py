@@ -9,14 +9,16 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from backend.chat.orchestrator import ChatOrchestrator
-from backend.core.config import DATA_DIR, get_deepseek_config
+from backend.core.config import DATA_DIR, LANGGRAPH_ENABLED, REDIS_SESSION_TTL_SECONDS, REDIS_URL, get_deepseek_config
 from backend.knowledge.knowledge_base import KnowledgeBase
+from backend.knowledge.neo4j_graph import get_knowledge_graph
 from backend.services.agent_service import ReactAgentService
 from backend.services.document_service import save_uploaded_document, save_uploaded_document_batch
 from backend.services.hybrid_search_service import HybridSearchService
 from backend.services.keyword_search_service import KeywordSearchService
 from backend.services.memory_store import ShortTermMemory
 from backend.services.qa_service import QAService
+from backend.services.redis_memory import RedisShortTermMemory
 from backend.services.rerank_service import RerankService
 from backend.services.routing.answer_route_service import AnswerRouteService
 from backend.tools.web_search_tool import WebSearchTool
@@ -27,7 +29,16 @@ class RagService:
 
     def __init__(self, data_dir: Path = DATA_DIR) -> None:
         self.config = get_deepseek_config()
-        self.memory = ShortTermMemory()
+        self.memory: ShortTermMemory
+        if REDIS_URL:
+            from redis import Redis
+
+            self.memory = RedisShortTermMemory(
+                Redis.from_url(REDIS_URL, socket_connect_timeout=3, socket_timeout=3),
+                ttl_seconds=REDIS_SESSION_TTL_SECONDS,
+            )
+        else:
+            self.memory = ShortTermMemory()
         self.knowledge_base = KnowledgeBase(data_dir)
         self.knowledge_base.ensure_bootstrapped()
         self.keyword_search_service = KeywordSearchService()
@@ -43,7 +54,17 @@ class RagService:
             self.rerank_service,
             self.web_search_tool,
         )
-        self.agent = ReactAgentService(self.config, self.knowledge_base, self.memory, self.web_search_tool)
+        agent_class = ReactAgentService
+        if LANGGRAPH_ENABLED:
+            from backend.chat.knowledge_graph import KnowledgeQueryWorkflow
+            from backend.chat.react_graph import GraphAgentService
+
+            graph = get_knowledge_graph()
+            self.qa.query_workflow = KnowledgeQueryWorkflow(
+                self.config, self.qa.retrieve_sources, graph.search if graph else None,
+            )
+            agent_class = GraphAgentService
+        self.agent = agent_class(self.config, self.knowledge_base, self.memory, self.web_search_tool)
         self.chat_orchestrator = ChatOrchestrator(self.qa, self.agent, self.answer_route_service)
         # best-effort background warmup so the first rerank query is not cold
         threading.Thread(target=self._warmup_rerank, name="rerank-warmup", daemon=True).start()
@@ -60,7 +81,10 @@ class RagService:
         return self.knowledge_base.search(query, top_k)
 
     def keyword_search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-        return self.keyword_search_service.search(query, top_k)
+        candidates = self.knowledge_base.external_keyword_candidates(query, top_k)
+        if candidates is None:
+            return self.keyword_search_service.search(query, top_k)
+        return [{**item, "rank": rank} for rank, item in enumerate(candidates, 1)]
 
     def hybrid_search(
         self,
@@ -144,6 +168,8 @@ class RagService:
         use_memory: bool = True,
         context_window: int = 4,
     ) -> dict[str, Any]:
+        if LANGGRAPH_ENABLED:
+            return self.agent.chat(question, top_k, reasoning, session_id, use_memory, context_window)
         return self.chat_orchestrator.auto_chat(
             question,
             top_k,
@@ -275,7 +301,7 @@ class RagService:
                 "deepseek_base_url": self.config["base_url"],
                 "has_api_key": bool(self.config["api_key"]),
                 "web_search": self.web_search_tool.info(),
-                "memory": "in_memory_short_term",
+                "memory": "redis" if REDIS_URL else "in_memory_short_term",
                 "keyword_search": self.keyword_search_service.info(),
                 "rerank": self.rerank_service.info(),
             }

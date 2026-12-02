@@ -1,0 +1,24 @@
+# Local Redis session storage. Combine with docker-compose.yml.
+services:
+  api:
+    environment:
+      RAG_REDIS_URL: ${RAG_REDIS_URL:-redis://session-redis:6379/0}
+      RAG_REDIS_SESSION_TTL_SECONDS: ${RAG_REDIS_SESSION_TTL_SECONDS:-86400}
+      RAG_LANGGRAPH: ${RAG_LANGGRAPH:-true}
+    depends_on:
+      session-redis:
+        condition: service_healthy
+
+  session-redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - session_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  session_redis:

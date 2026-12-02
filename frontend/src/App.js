@@ -5,6 +5,7 @@ import {
   deleteDocument as deleteDocumentRequest,
   fetchDocuments,
   uploadDocumentsBatch,
+  fetchIngestJob,
   fetchInfo,
   rebuildKnowledgeBaseIndex,
   renderError,
@@ -136,6 +137,36 @@ export default {
       }
     }
 
+    async function trackIngestJobs(entries) {
+      let jobs = entries;
+      const pending = (job) => ["queued", "running"].includes(job.status);
+      for (let attempt = 0; jobs.some(pending) && attempt < 40; attempt += 1) {
+        uploadStatus.text = `正在入库：${jobs.filter(pending).length} 个任务待完成`;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        jobs = await Promise.all(jobs.map(async (job) => {
+          if (!pending(job)) return job;
+          try {
+            return await fetchIngestJob(job.task_id);
+          } catch {
+            return job;
+          }
+        }));
+      }
+      const published = jobs.filter((job) => job.status === "published");
+      const failed = jobs.filter((job) => ["rejected", "failed"].includes(job.status));
+      const remaining = jobs.filter(pending);
+      const superseded = jobs.filter((job) => job.status === "superseded");
+      const parts = [`${published.length} 已入库`];
+      if (failed.length) parts.push(`${failed.length} 失败`);
+      if (superseded.length) parts.push(`${superseded.length} 已取消或被替换`);
+      if (remaining.length) parts.push(`待完成任务 ${remaining.map((job) => job.task_id).join("、")}`);
+      uploadStatus.text = parts.join(" / ");
+      uploadStatus.kind = failed.length ? "error" : remaining.length ? "" : "success";
+      if (failed.length) {
+        addMessage("system", failed.map((job) => `${job.filename}：${job.error}${job.task_id ? `（任务 ${job.task_id}）` : ""}`).join("\n"));
+      }
+    }
+
     async function uploadDocument() {
       if (!selectedFile.value || uploading.value || rebuilding.value) return;
 
@@ -147,25 +178,35 @@ export default {
 
       try {
         const files = Array.from(selectedFile.value instanceof File ? [selectedFile.value] : selectedFile.value);
+        let submitted = [];
         if (files.length > 1) {
           const data = await uploadDocumentsBatch(files);
           const s = data.summary;
-          uploadStatus.text = `批量完成：${s.indexed} 成功 / ${s.skipped} 跳过 / ${s.failed} 失败`;
-          uploadStatus.kind = s.failed ? "error" : "success";
-          const failedNames = data.results.filter((r) => r.error).map((r) => `${r.filename}：${r.error}`);
-          if (failedNames.length) {
-            addMessage("system", `批量上传部分失败：
-${failedNames.join("；")}`);
+          if (s.queued) {
+            submitted = data.results;
           } else {
-            addMessage("system", `批量上传完成：${s.indexed} 个文档已入库。`);
+            uploadStatus.text = `批量完成：${s.indexed} 成功 / ${s.skipped} 跳过 / ${s.failed} 失败`;
+            uploadStatus.kind = s.failed ? "error" : "success";
+            const failedNames = data.results.filter((r) => r.error).map((r) => `${r.filename}：${r.error}`);
+            if (failedNames.length) {
+              addMessage("system", `批量上传部分失败：
+${failedNames.join("；")}`);
+            } else {
+              addMessage("system", `批量上传完成：${s.indexed} 个文档已入库。`);
+            }
           }
         } else {
           const data = await uploadDocumentFile(files[0] || selectedFile.value);
-          uploadStatus.text = `${data.filename} 已增量入库`;
-          uploadStatus.kind = "success";
-          addMessage("system", `${data.filename} 上传成功，已增量入库，现在可以参与检索问答。`);
+          if (data.task_id) {
+            submitted = [data];
+          } else {
+            uploadStatus.text = `${data.filename} 已增量入库`;
+            uploadStatus.kind = "success";
+            addMessage("system", `${data.filename} 上传成功，已增量入库，现在可以参与检索问答。`);
+          }
         }
         selectedFile.value = null;
+        if (submitted.length) await trackIngestJobs(submitted);
         await Promise.all([loadDocuments(), loadInfo({ resetMessage: false })]);
       } catch (error) {
         uploadStatus.text = renderError(error);

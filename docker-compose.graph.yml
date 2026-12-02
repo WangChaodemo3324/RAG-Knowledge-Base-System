@@ -1,0 +1,40 @@
+# Neo4j development overlay. Combine with the base and ingest Compose files.
+x-graph-env: &graph-env
+  RAG_NEO4J_URI: bolt://knowledge-graph:7687
+  RAG_NEO4J_USER: neo4j
+  RAG_NEO4J_PASSWORD: ${RAG_NEO4J_PASSWORD:-rag-local-graph-password}
+
+services:
+  api:
+    environment:
+      <<: *graph-env
+      RAG_LANGGRAPH: "true"
+    depends_on:
+      knowledge-graph:
+        condition: service_healthy
+
+  ingest-worker:
+    environment: *graph-env
+    depends_on:
+      knowledge-graph:
+        condition: service_healthy
+
+  knowledge-graph:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: neo4j/${RAG_NEO4J_PASSWORD:-rag-local-graph-password}
+      RAG_NEO4J_PASSWORD: ${RAG_NEO4J_PASSWORD:-rag-local-graph-password}
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 128m
+    volumes:
+      - knowledge_graph:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$$RAG_NEO4J_PASSWORD\" 'RETURN 1' >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  knowledge_graph:

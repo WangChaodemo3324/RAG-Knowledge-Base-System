@@ -1,0 +1,99 @@
+# Local MinIO/Kafka ingest overlay. Combine with docker-compose.yml.
+x-ingest-env: &ingest-env
+  RAG_ASYNC_INGEST: "true"
+  RAG_MINIO_URL: http://document-storage:9000
+  RAG_MINIO_BUCKET: rag-documents
+  RAG_MINIO_ACCESS_KEY: ${RAG_MINIO_ACCESS_KEY:-rag_local_ingest}
+  RAG_MINIO_SECRET_KEY: ${RAG_MINIO_SECRET_KEY:-rag_local_ingest_password}
+  RAG_KAFKA_BOOTSTRAP: ingest-broker:9092
+  RAG_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag_local_dev}@db:5432/${POSTGRES_DB:-rag}
+
+x-ingest-service: &ingest-service
+  image: rag-ingest-local
+  pull_policy: never
+  restart: unless-stopped
+  environment: *ingest-env
+  depends_on:
+    api:
+      condition: service_healthy
+    ingest-broker:
+      condition: service_healthy
+    document-bucket:
+      condition: service_completed_successfully
+
+services:
+  api:
+    image: rag-ingest-local
+    environment: *ingest-env
+    depends_on:
+      document-bucket:
+        condition: service_completed_successfully
+
+  document-storage:
+    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${RAG_MINIO_ACCESS_KEY:-rag_local_ingest}
+      MINIO_ROOT_PASSWORD: ${RAG_MINIO_SECRET_KEY:-rag_local_ingest_password}
+    volumes:
+      - document_objects:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  document-bucket:
+    image: rag-ingest-local
+    pull_policy: never
+    environment: *ingest-env
+    depends_on:
+      document-storage:
+        condition: service_healthy
+    command: ["python", "-m", "backend.services.object_store"]
+
+  ingest-broker:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://ingest-broker:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@ingest-broker:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+    volumes:
+      - ingest_kafka:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "127.0.0.1:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  ingest-dispatcher:
+    <<: *ingest-service
+    command: ["python", "-m", "backend.indexing.ingest_worker", "dispatcher"]
+
+  ingest-worker:
+    <<: *ingest-service
+    environment:
+      <<: *ingest-env
+      HF_HUB_CACHE: /app/hf-cache/hub
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      RAG_DATA_DIR: /app/resource data
+    volumes:
+      - hf_cache:/app/hf-cache
+      - "./resource data:/app/resource data"
+    command: ["python", "-m", "backend.indexing.ingest_worker", "worker"]
+
+volumes:
+  document_objects:
+  ingest_kafka:
