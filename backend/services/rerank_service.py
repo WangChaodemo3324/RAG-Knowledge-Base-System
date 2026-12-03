@@ -10,6 +10,7 @@ Both paths produce identical rerank scores for bge-reranker models.
 from __future__ import annotations
 
 import time
+from threading import Lock
 from typing import Any
 
 from backend.core import metrics
@@ -61,16 +62,17 @@ class RerankService:
         self.model: Any | None = None
         self.model_backend: str = ""
         self.load_error: str = ""
+        self._inference_lock = Lock()
 
     def rerank(self, query: str, candidates: list[dict[str, Any]], top_k: int = 5) -> list[dict[str, Any]]:
         valid_candidates = [candidate for candidate in candidates if candidate.get("content")]
         if not valid_candidates:
             return []
 
-        model = self._model()
         pairs = [[query, str(candidate.get("content") or "")[:1200]] for candidate in valid_candidates]
         started = time.perf_counter()
-        scores = model.predict(pairs)
+        with self._inference_lock:
+            scores = self._model().predict(pairs)
         metrics.record_stage("rerank_ms", (time.perf_counter() - started) * 1000)
 
         results: list[dict[str, Any]] = []
@@ -93,6 +95,10 @@ class RerankService:
             "rerank_backend": self.model_backend,
             "rerank_load_error": self.load_error,
         }
+
+    def warmup(self) -> None:
+        with self._inference_lock:
+            self._model()
 
     def _model(self) -> Any:
         if self.model is not None:

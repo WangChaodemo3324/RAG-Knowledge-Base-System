@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import date
 from typing import Any
 
@@ -25,6 +26,7 @@ class ReactAgentService:
         self.knowledge_base = knowledge_base
         self.memory = memory
         self.web_search_tool = web_search_tool or WebSearchTool()
+        self.read_view = nullcontext
 
     def _ensure_api_key(self) -> None:
         if not self.config["api_key"]:
@@ -113,11 +115,12 @@ class ReactAgentService:
         sources: list[dict[str, Any]] = []
         trace: list[dict[str, Any]] = []
 
-        for step in range(1, max_steps + 1):
-            decision = self._choose_action(question, sources, history, step, max_steps)
-            self._perform_action(decision, step, top_k, sources, trace)
-            if decision["action"] == "finish":
-                break
+        with self.read_view():
+            for step in range(1, max_steps + 1):
+                decision = self._choose_action(question, sources, history, step, max_steps)
+                self._perform_action(decision, step, top_k, sources, trace)
+                if decision["action"] == "finish":
+                    break
         return self._answer(question, history, sources, trace, reasoning, session_id, use_memory, context_window)
 
     def _perform_action(

@@ -38,6 +38,7 @@ class ChatRequest(BaseModel):
     session_id: str = Field("default", min_length=1, max_length=80, description="短期记忆会话 ID")
     use_memory: bool = Field(True, description="是否读取并写入短期记忆")
     context_window: int = Field(4, ge=0, le=10, description="带入最近几轮历史对话")
+    request_id: str | None = Field(None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class MemoryClearRequest(BaseModel):

@@ -4,6 +4,8 @@ from typing import Any
 
 from backend.services.routing.route_schema import EvidenceDecision
 
+DEFAULT_RERANK_SCORE_THRESHOLD = 0.25
+
 
 class EvidenceChecker:
     """Judge whether retrieved KB candidates are strong enough to answer from KB.
@@ -15,7 +17,7 @@ class EvidenceChecker:
     0.012 above the weakest positive.
     """
 
-    def __init__(self, min_content_length: int = 80, score_threshold: float = 0.25) -> None:
+    def __init__(self, min_content_length: int = 80, score_threshold: float = DEFAULT_RERANK_SCORE_THRESHOLD) -> None:
         self.min_content_length = min_content_length
         self.score_threshold = score_threshold
 

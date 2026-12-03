@@ -23,7 +23,7 @@ def fake_embedding_for_ci(monkeypatch):
         def embed_query(self, text):
             return [0.1] * 1024
 
-    monkeypatch.setattr("backend.indexing.embedding_provider.get_embedding", lambda: _FakeEmbedding())
+    monkeypatch.setattr("backend.indexing.index_pipeline.get_embedding", lambda: _FakeEmbedding())
     monkeypatch.setattr("backend.knowledge.knowledge_base.get_embedding", lambda: _FakeEmbedding())
 
 

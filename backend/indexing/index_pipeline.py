@@ -51,6 +51,10 @@ class DocumentNotFoundError(IndexPipelineError):
     pass
 
 
+class EmptyDocumentError(IndexPipelineError):
+    pass
+
+
 class IndexPipeline:
     def __init__(
         self,
@@ -156,32 +160,37 @@ class IndexPipeline:
             source_path = self.processor.data_dir / file_name
 
             with self._session() as session:
+                pg_store.lock_index_tasks(session)
                 version = pg_store.require_active_version(session)
                 task = pg_store.start_task(session, "delete_document", version_id=version.id)
+                pg_store.lock_index_version_for_write(session, version.id)
                 existed = pg_store.delete_document(session, version.id, file_name)
-                if not existed:
-                    pg_store.finish_task(session, task.id, succeeded=False, message="document not found")
-                    raise DocumentNotFoundError(f"文档不在索引中: {file_name}")
-                session.execute(
+                cancelled = session.execute(
                     update(DocumentIngestJob)
                     .where(
                         DocumentIngestJob.file_name == file_name,
                         DocumentIngestJob.status.in_(("queued", "running", "failed")),
                     )
                     .values(status="superseded", claim_token=None, lease_until=None)
-                )
+                    .returning(DocumentIngestJob.id)
+                ).scalars().all()
+                if not existed and not cancelled:
+                    pg_store.finish_task(session, task.id, succeeded=False, message="document not found")
+                    raise DocumentNotFoundError(f"文档不在索引中: {file_name}")
                 moved = False
                 if source_path.is_file():
                     destination = trash_dir / file_name
                     source_path.replace(destination)  # atomic same-volume move
                     moved = True
-                version.content_revision += 1
+                if existed:
+                    version.content_revision += 1
                 pg_store.finish_task(session, task.id, succeeded=True, message=f"deleted {file_name}")
                 stats = pg_store.version_stats(session, version.id)
 
             return {
                 "file_name": file_name,
                 "deleted_from_index": existed,
+                "cancelled_ingest_jobs": len(cancelled),
                 "source_moved_to_trash": moved,
                 "trash_path": str(trash_dir / file_name) if moved else "",
                 "total_stats": stats,
@@ -375,6 +384,7 @@ class IndexPipeline:
         pg_store.lock_index_tasks(session)
         version = pg_store.require_active_version(session)
         task = pg_store.start_task(session, "incremental", version_id=version.id)
+        pg_store.lock_index_version_for_write(session, version.id)
 
         existing = pg_store.get_document(session, version.id, file_name)
         if existing is not None and existing.status == "indexed":
@@ -444,6 +454,12 @@ class IndexPipeline:
         file_path = file_path.resolve()
         fingerprint = self.processor.fingerprint(file_path)
         documents = self.processor.load_file(file_path)
+        return self.prepare_documents(file_path, fingerprint, documents)
+
+    def prepare_documents(
+        self, file_path: Path, fingerprint: dict[str, Any], documents: list[Any],
+        *, heartbeat: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         split_result = self.processor.split_documents(documents)
         chunk_settings = self.processor.chunk_settings()
         children, _chunk_ids, parent_records, _parent_ids = self.metadata_builder.prepare_chunks(
@@ -456,7 +472,7 @@ class IndexPipeline:
             chunk_settings=chunk_settings,
         )
         if not children:
-            raise IndexPipelineError(f"No text chunks generated from: {file_path}")
+            raise EmptyDocumentError(f"No text chunks generated from: {file_path.name}")
 
         parent_rows = [
             {
@@ -478,7 +494,7 @@ class IndexPipeline:
             }
             for index, child in enumerate(children)
         ]
-        self._embed_rows(child_rows)
+        self._embed_rows(child_rows, heartbeat=heartbeat)
         return {
             "fingerprint": fingerprint,
             "chunk_settings": chunk_settings,
@@ -489,12 +505,16 @@ class IndexPipeline:
             "children_rowcount": len(child_rows),
         }
 
-    def _embed_rows(self, child_rows: list[dict[str, Any]]) -> None:
+    def _embed_rows(self, child_rows: list[dict[str, Any]], *, heartbeat: Callable[[], None] | None = None) -> None:
         texts = [row["content"] for row in child_rows]
         batch_size = 8
         vectors: list[list[float]] = []
         for start in range(0, len(texts), batch_size):
+            if heartbeat is not None:
+                heartbeat()
             vectors.extend(self.embedding.embed_documents(texts[start : start + batch_size]))
+        if len(vectors) != len(child_rows):
+            raise IndexPipelineError("Embedding response count does not match the input chunks")
         for row, vector in zip(child_rows, vectors):
             row["embedding"] = vector
 

@@ -1,0 +1,40 @@
+{"id":"rag-01","category":"exact","question":"哪些变更需要按高风险发布处理？","expected_behavior":"answer","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"2.1 高风险变更判定条件"}]}
+{"id":"rag-02","category":"exact","question":"上线发布前需要哪些文档和审批材料？","expected_behavior":"answer","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"5.1 必备文档与审批材料"}]}
+{"id":"rag-03","category":"exact","question":"哪些条件触发生产发布强制回滚？","expected_behavior":"answer","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"八、强制回滚条件"}]}
+{"id":"rag-04","category":"exact","question":"P1 故障触发条件与响应时效是什么？","expected_behavior":"answer","evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"4.1 P1 事件"}]}
+{"id":"rag-05","category":"exact","question":"差旅报销金额怎么分级审批？","expected_behavior":"answer","evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"6.2 审批金额阈值"}]}
+{"id":"rag-06","category":"exact","question":"客户数据定为哪几级，各级按什么依据区分？","expected_behavior":"answer","evidence":[{"file_name":"客户数据分级与访问控制管理制度.md","section":"四、数据分级标准"}]}
+{"id":"rag-07","category":"exact","question":"首周入职培训必须完成什么里程碑？","expected_behavior":"answer","evidence":[{"file_name":"澄星智能新员工入职培训手册.md","section":"4.2 首周必须完成的里程碑"}]}
+{"id":"rag-08","category":"paraphrase","question":"进入不适合上线的时段，哪些紧急情况还能例外放行？","expected_behavior":"answer","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"4.3 冻结期例外规则"}]}
+{"id":"rag-09","category":"paraphrase","question":"真出了故障，怎么把应急过程凭据留全，方便回来复盘？","expected_behavior":"answer","evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"10.1 证据留存"}]}
+{"id":"rag-10","category":"paraphrase","question":"出差回来隔了好几天，还来得及提交费用申请吗？","expected_behavior":"answer","evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"6.1 报销时限"}]}
+{"id":"rag-11","category":"paraphrase","question":"临时开通数据权限时，哪些情况走例外流程？","expected_behavior":"answer","evidence":[{"file_name":"客户数据分级与访问控制管理制度.md","section":"6.2 例外场景"}]}
+{"id":"rag-12","category":"paraphrase","question":"第一周漏了入职课程，按什么办法补课？","expected_behavior":"answer","evidence":[{"file_name":"澄星智能新员工入职培训手册.md","section":"4.3 缺席与补训流程"}]}
+{"id":"rag-13","category":"paraphrase","question":"把材料交给客服机器人前，先查哪些东西才能入库？","expected_behavior":"answer","evidence":[{"file_name":"星联智服全渠道客服平台上线与运营管理手册.md","section":"8.2 知识接入前检查"}]}
+{"id":"rag-14","category":"paraphrase","question":"检索系统出问题，NovaRAG 可以先关闭或降低哪些能力？","expected_behavior":"answer","evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"7.1 `NovaRAG` 检索服务降级"}]}
+{"id":"rag-15","category":"compound","question":"生产变更有哪些强制回滚条件？回滚完成后需要归档哪些证据？","expected_behavior":"answer","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"八、强制回滚条件"},{"file_name":"生产环境发布与回滚操作规范.md","section":"9.2 回滚证据归档要求"}]}
+{"id":"rag-16","category":"compound","question":"P1 事件多久响应？预计超过 RTO 时如何处理？","expected_behavior":"answer","evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"4.1 P1 事件"},{"file_name":"核心业务系统故障应急响应预案.md","section":"8.1 预计超出 RTO 时的处理"}]}
+{"id":"rag-17","category":"compound","question":"差旅酒店住宿上限怎么定？丢失票据怎么办？","expected_behavior":"answer","evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"4.2 酒店住宿标准"},{"file_name":"差旅与费用报销管理办法.md","section":"7.3 丢票与异常票据处理"}]}
+{"id":"rag-18","category":"compound","question":"客户数据导出有哪些要求？向外部共享有哪些限制？","expected_behavior":"answer","evidence":[{"file_name":"客户数据分级与访问控制管理制度.md","section":"7.3 导出要求"},{"file_name":"客户数据分级与访问控制管理制度.md","section":"7.4 对外共享限制"}]}
+{"id":"rag-19","category":"compound","question":"通识考试考什么？不通过怎么补考？","expected_behavior":"answer","evidence":[{"file_name":"澄星智能新员工入职培训手册.md","section":"7.1 通识考试结构"},{"file_name":"澄星智能新员工入职培训手册.md","section":"7.2 补考规则"}]}
+{"id":"rag-20","category":"compound","question":"哪些内容不适合入客服机器人知识库？哪些主题不能让机器人直接回答？","expected_behavior":"answer","evidence":[{"file_name":"星联智服全渠道客服平台上线与运营管理手册.md","section":"8.4 不适合接入机器人知识库的内容"},{"file_name":"星联智服全渠道客服平台上线与运营管理手册.md","section":"10.3 不建议交给机器人直接回答的主题"}]}
+{"id":"rag-21","category":"compound","question":"差旅报销按什么金额阈值审批？生产发布前分别要准备哪些审批材料？","expected_behavior":"answer","evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"6.2 审批金额阈值"},{"file_name":"生产环境发布与回滚操作规范.md","section":"5.1 必备文档与审批材料"}]}
+{"id":"rag-22","category":"scope","question":"只查指定文件，发布过程出现异常时有哪些强制回滚条件？","expected_behavior":"answer","file_name":"生产环境发布与回滚操作规范.md","evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"八、强制回滚条件"}]}
+{"id":"rag-23","category":"scope","question":"从指定的故障预案查，对外沟通要遵循哪些原则？","expected_behavior":"answer","file_name":"核心业务系统故障应急响应预案.md","evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"9.2 对外沟通原则"}]}
+{"id":"rag-24","category":"scope","question":"只根据指定文件说明客户数据允许存储在哪些平台。","expected_behavior":"answer","file_name":"客户数据分级与访问控制管理制度.md","evidence":[{"file_name":"客户数据分级与访问控制管理制度.md","section":"7.1 允许存储的平台"}]}
+{"id":"rag-25","category":"scope","question":"只根据差旅办法，回答申请要提前多久。","expected_behavior":"answer","file_name":"差旅与费用报销管理办法.md","evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"3.2 提前申请时限"}]}
+{"id":"rag-26","category":"scope","question":"仅依据客服平台手册说明父块为什么不用来直接召回。","expected_behavior":"answer","file_name":"星联智服全渠道客服平台上线与运营管理手册.md","evidence":[{"file_name":"星联智服全渠道客服平台上线与运营管理手册.md","section":"9.3.2 为什么不直接把父块拿去做召回"}]}
+{"id":"rag-27","category":"follow_up","question":"那它需要哪些附件？","expected_behavior":"answer","history":[{"role":"user","content":"我正在办理差旅报销。"}],"evidence":[{"file_name":"差旅与费用报销管理办法.md","section":"7.2 附件清单"}]}
+{"id":"rag-28","category":"follow_up","question":"那超过这个恢复目标之前应该怎么办？","expected_behavior":"answer","history":[{"role":"user","content":"我想了解核心业务的故障恢复时间目标 RTO。"}],"evidence":[{"file_name":"核心业务系统故障应急响应预案.md","section":"8.1 预计超出 RTO 时的处理"}]}
+{"id":"rag-29","category":"follow_up","question":"那例外情况怎么处理？","expected_behavior":"answer","history":[{"role":"user","content":"我们在讨论生产发布的冻结窗口。"}],"evidence":[{"file_name":"生产环境发布与回滚操作规范.md","section":"4.3 冻结期例外规则"}]}
+{"id":"rag-30","category":"follow_up","question":"那我要怎么补考？","expected_behavior":"answer","history":[{"role":"user","content":"我刚参加新员工的通识考试。"}],"evidence":[{"file_name":"澄星智能新员工入职培训手册.md","section":"7.2 补考规则"}]}
+{"id":"rag-31","category":"follow_up","question":"那它的权限复核是怎么做的？","expected_behavior":"answer","history":[{"role":"user","content":"我说的是客户数据访问权限。"}],"evidence":[{"file_name":"客户数据分级与访问控制管理制度.md","section":"8.3 权限复核机制"}]}
+{"id":"rag-32","category":"follow_up","question":"它有哪些推荐配置参数？","expected_behavior":"answer","history":[{"role":"user","content":"想了解客服知识库的 Parent-Child 切块。"}],"evidence":[{"file_name":"星联智服全渠道客服平台上线与运营管理手册.md","section":"9.2 推荐配置"}]}
+{"id":"rag-33","category":"abstain","question":"珠穆朗玛峰常见的登顶季节是什么？","expected_behavior":"abstain","evidence":[]}
+{"id":"rag-34","category":"abstain","question":"意大利古城庞贝的主要考古区域有哪些？","expected_behavior":"abstain","evidence":[]}
+{"id":"rag-35","category":"abstain","question":"请根据知识库给出 XX-999 智能网关的恢复出厂设置操作。","expected_behavior":"abstain","evidence":[]}
+{"id":"rag-36","category":"abstain","question":"公司报销制度规定员工可报销哪些私家宠物体检项目？","expected_behavior":"abstain","file_name":"差旅与费用报销管理办法.md","evidence":[]}
+{"id":"rag-37","category":"clarify","question":"它怎么处理？","expected_behavior":"clarify","evidence":[]}
+{"id":"rag-38","category":"clarify","question":"那下一步怎么申请？","expected_behavior":"clarify","history":[{"role":"user","content":"我想同时了解差旅申请和客户数据权限申请。"}],"evidence":[]}
+{"id":"rag-39","category":"clarify","question":"这份文档的审批要求是什么？","expected_behavior":"clarify","evidence":[]}
+{"id":"rag-40","category":"clarify","question":"那失败了要怎么恢复？","expected_behavior":"clarify","history":[{"role":"user","content":"这次要分别讨论生产发布与核心业务故障应急。"}],"evidence":[]}

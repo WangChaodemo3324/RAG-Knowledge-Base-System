@@ -6,6 +6,7 @@ x-ingest-env: &ingest-env
   RAG_MINIO_ACCESS_KEY: ${RAG_MINIO_ACCESS_KEY:-rag_local_ingest}
   RAG_MINIO_SECRET_KEY: ${RAG_MINIO_SECRET_KEY:-rag_local_ingest_password}
   RAG_KAFKA_BOOTSTRAP: ingest-broker:9092
+  RAG_KAFKA_TOPIC: ${RAG_KAFKA_TOPIC:-rag-document-ingest}
   RAG_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag_local_dev}@db:5432/${POSTGRES_DB:-rag}
 
 x-ingest-service: &ingest-service
@@ -16,8 +17,8 @@ x-ingest-service: &ingest-service
   depends_on:
     api:
       condition: service_healthy
-    ingest-broker:
-      condition: service_healthy
+    ingest-topic:
+      condition: service_completed_successfully
     document-bucket:
       condition: service_completed_successfully
 
@@ -77,6 +78,24 @@ services:
       retries: 10
       start_period: 20s
 
+  ingest-topic:
+    image: apache/kafka:4.1.1
+    depends_on:
+      ingest-broker:
+        condition: service_healthy
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
+    command:
+      - --bootstrap-server
+      - ingest-broker:9092
+      - --create
+      - --if-not-exists
+      - --topic
+      - ${RAG_KAFKA_TOPIC:-rag-document-ingest}
+      - --partitions
+      - "1"
+      - --replication-factor
+      - "1"
+
   ingest-dispatcher:
     <<: *ingest-service
     command: ["python", "-m", "backend.indexing.ingest_worker", "dispatcher"]
@@ -88,6 +107,7 @@ services:
       HF_HUB_CACHE: /app/hf-cache/hub
       HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
       HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      RAG_INGEST_MODEL_REVISION: ${RAG_INGEST_MODEL_REVISION:-}
       RAG_DATA_DIR: /app/resource data
     volumes:
       - hf_cache:/app/hf-cache

@@ -29,6 +29,8 @@ ASYNC_INGEST_ENABLED = os.getenv("RAG_ASYNC_INGEST", "false").strip().lower() ==
 EXTERNAL_SEARCH_ENABLED = os.getenv("RAG_EXTERNAL_SEARCH", "false").strip().lower() == "true"
 REDIS_URL = os.getenv("RAG_REDIS_URL", "").strip()
 REDIS_SESSION_TTL_SECONDS = int(os.getenv("RAG_REDIS_SESSION_TTL_SECONDS", "86400"))
+CONVERSATION_ARCHIVE_ENABLED = os.getenv("RAG_CONVERSATION_ARCHIVE", "false").strip().lower() == "true"
+CONVERSATION_LEASE_SECONDS = int(os.getenv("RAG_CONVERSATION_LEASE_SECONDS", "120"))
 LANGGRAPH_ENABLED = os.getenv("RAG_LANGGRAPH", "false").strip().lower() == "true"
 EVIDENCE_TOKEN_BUDGET = int(os.getenv("RAG_EVIDENCE_TOKEN_BUDGET", "0"))
 GENERATION_TOKENIZER_JSON = os.getenv("RAG_GENERATION_TOKENIZER_JSON", "").strip()

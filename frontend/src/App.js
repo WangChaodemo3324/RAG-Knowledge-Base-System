@@ -4,6 +4,7 @@ import {
   clearMemory as clearMemoryRequest,
   deleteDocument as deleteDocumentRequest,
   fetchDocuments,
+  fetchConversationHistory,
   uploadDocumentsBatch,
   fetchIngestJob,
   fetchInfo,
@@ -13,7 +14,7 @@ import {
   submitRagRequest,
   submitRagStream,
   uploadDocumentFile,
-} from "./api.js?v=20261115-6";
+} from "./api.js?v=20261202-archive";
 import SourcePanel from "./components/SourcePanel.js?v=20261115-6";
 import TopBar from "./components/TopBar.js?v=20260604-1";
 import WorkspacePanel from "./components/WorkspacePanel.js?v=20260604-1";
@@ -26,7 +27,7 @@ import {
   pendingTextForMode,
   sendTextForMode,
 } from "./modes.js?v=20260604-1";
-import { loadSessionId } from "./session.js?v=20260528-3";
+import { createRequestId, loadSessionId } from "./session.js?v=20261202-archive";
 
 export default {
   name: "App",
@@ -140,8 +141,11 @@ export default {
     async function trackIngestJobs(entries) {
       let jobs = entries;
       const pending = (job) => ["queued", "running"].includes(job.status);
+      const stageLabels = { parse: "解析", prepare: "切块与嵌入", publish: "索引发布" };
       for (let attempt = 0; jobs.some(pending) && attempt < 40; attempt += 1) {
-        uploadStatus.text = `正在入库：${jobs.filter(pending).length} 个任务待完成`;
+        const activeJobs = jobs.filter(pending);
+        const label = activeJobs.length === 1 ? stageLabels[activeJobs[0].stage] : "";
+        uploadStatus.text = `正在入库：${label || `${activeJobs.length} 个任务待完成`}`;
         await new Promise((resolve) => setTimeout(resolve, 2000));
         jobs = await Promise.all(jobs.map(async (job) => {
           if (!pending(job)) return job;
@@ -163,7 +167,11 @@ export default {
       uploadStatus.text = parts.join(" / ");
       uploadStatus.kind = failed.length ? "error" : remaining.length ? "" : "success";
       if (failed.length) {
-        addMessage("system", failed.map((job) => `${job.filename}：${job.error}${job.task_id ? `（任务 ${job.task_id}）` : ""}`).join("\n"));
+        addMessage("system", failed.map((job) => {
+          const stage = stageLabels[job.last_error_stage];
+          return [job.filename, stage ? `${stage}失败` : "", job.error, job.task_id ? `任务 ${job.task_id}` : ""]
+            .filter(Boolean).join(" · ");
+        }).join("\n"));
       }
     }
 
@@ -305,11 +313,31 @@ ${failedNames.join("；")}`);
         // 问答进行中不允许覆盖对话记录（时序竞争会让回答丢失）
         if (options.resetMessage !== false && !busy.value) {
           messages.value = [{ role: "system", text: `知识库已加载：${data.data_files?.length || 0} 个文件，${data.chunk_count} 个文本块。` }];
+          if (data.memory === "postgresql_archive") await restoreHistory();
         }
       } catch (error) {
         info.statusKind = "error";
         info.statusText = "加载失败";
         messages.value = [{ role: "system", text: renderError(error) }];
+      }
+    }
+
+    async function restoreHistory() {
+      const startMessages = messages.value;
+      const startLength = startMessages.length;
+      try {
+        const data = await fetchConversationHistory(sessionId.value);
+        if (busy.value || messages.value !== startMessages || messages.value.length !== startLength) return;
+        for (const item of data.messages) {
+          const interrupted = item.status === "interrupted" ? "\n\n（此回答已中断）" : "";
+          messages.value.push({ role: item.role, text: item.content + interrupted });
+          if (item.role === "assistant") sources.value = item.sources || [];
+        }
+        scrollMessages();
+      } catch (error) {
+        if (!busy.value && messages.value === startMessages && messages.value.length === startLength) {
+          addMessage("system", renderError(error));
+        }
       }
     }
 
@@ -335,6 +363,7 @@ ${failedNames.join("；")}`);
         };
         const payload = {
           question: text,
+          request_id: createRequestId(),
           top_k: Number(topK.value),
           query_mode: mode.value === "chat" ? (activeDocument.value ? "DOCUMENT" : "AUTO_DOCUMENT") : "OPEN_CHAT",
           retrieval_mode: retrievalMode.value,

@@ -81,7 +81,11 @@ class ChatOrchestrator:
                 context_window,
                 selected_file if plan.query_mode == ChatQueryMode.DOCUMENT else "",
             )
-            route_info = self.route_service.route_question(question, plan.query_mode.value)
+            if result.get("needs_clarification"):
+                route_info = {"route": CLARIFY, "route_reason": "检索对象需要澄清"}
+                plan = ChatExecutionPlan(plan.query_mode, ExecutionMode.CLARIFICATION, route_info["route_reason"])
+            else:
+                route_info = self.route_service.route_question(question, plan.query_mode.value)
             self._decorate_route(result, route_info)
 
         result["query_mode"] = plan.query_mode.value
@@ -156,7 +160,18 @@ class ChatOrchestrator:
             return self._clarify_question_response(question, early_route, session_id, use_memory, context_window)
 
         trace: list[dict[str, Any]] = []
-        kb_results = self.qa_service.retrieve_sources(question, top_k, retrieval_mode)
+        retrieval_incomplete = False
+        if self.qa_service.query_workflow is None:
+            kb_results = self.qa_service.retrieve_sources(question, top_k, retrieval_mode)
+        else:
+            history = self.qa_service.memory.format_history(session_id, context_window) if use_memory else ""
+            result = self.qa_service.query_workflow.search(question, history, top_k, retrieval_mode, "")
+            if result.clarification:
+                response = self.qa_service.clarify_query(question, result.clarification, session_id, use_memory)
+                self._decorate_route(response, {"route": CLARIFY, "route_reason": "检索对象需要澄清"})
+                return response
+            kb_results = result.sources
+            retrieval_incomplete = result.incomplete
         trace.append(self._trace_item(1, "local_search", question, f"找到 {len(kb_results)} 条知识库候选证据"))
         route_info = self.route_service.route_question(question, "AUTO_MODE", kb_results=kb_results)
         route = route_info["route"]
@@ -171,6 +186,7 @@ class ChatOrchestrator:
                 use_memory,
                 context_window,
                 precomputed_sources=kb_results,
+                retrieval_incomplete=retrieval_incomplete,
             )
             self._decorate_route(result, route_info, trace)
             return result

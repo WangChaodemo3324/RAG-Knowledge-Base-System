@@ -17,6 +17,7 @@ from backend.indexing.embedding_provider import get_embedding
 from backend.indexing.external_search import ExternalSearchError, indexes_for_generation
 from backend.indexing.index_pipeline import IndexPipeline
 from backend.knowledge.external_retrieval import canonical_children, search_snapshot
+from backend.knowledge.index_read_view import current_read_view, require_search_version
 from backend.knowledge.source_utils import doc_to_source
 
 _CHILD_SCORE_FIELDS = (
@@ -47,7 +48,7 @@ class KnowledgeBase:
             return None
         with session_scope() as session:
             session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            version = pg_store.require_active_version(session)
+            version = require_search_version(session)
             if not version.external_search_ready:
                 return None
             vector = self._query_embedding(query)
@@ -73,7 +74,7 @@ class KnowledgeBase:
             return None
         with session_scope() as session:
             session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            version = pg_store.require_active_version(session)
+            version = require_search_version(session)
             if not version.external_search_ready:
                 return None
             try:
@@ -123,7 +124,7 @@ class KnowledgeBase:
         with session_scope() as session:
             if EXTERNAL_SEARCH_ENABLED:
                 session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            version = pg_store.require_active_version(session)
+            version = require_search_version(session)
             candidates = self._vector_children(session, version, query_embedding, top_k * 3, file_name)
             expanded = pg_store.expand_children_to_parents(
                 session, version.id, candidates, top_k=top_k, extra_child_fields=_CHILD_SCORE_FIELDS
@@ -136,7 +137,7 @@ class KnowledgeBase:
         with session_scope() as session:
             if EXTERNAL_SEARCH_ENABLED:
                 session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            version = pg_store.require_active_version(session)
+            version = require_search_version(session)
             results = self._vector_children(session, version, query_embedding, top_k, file_name)
         metrics.record_stage("vector_search_ms", (time.perf_counter() - started) * 1000)
         return results
@@ -146,7 +147,10 @@ class KnowledgeBase:
             return []
         pinned = candidates[0].get("generation_id")
         with session_scope() as session:
-            if pinned is None:
+            if current_read_view() is not None:
+                version = require_search_version(session)
+                candidates = [item for item in candidates if item.get("generation_id", version.id) == version.id]
+            elif pinned is None:
                 version = pg_store.require_active_version(session)
                 if EXTERNAL_SEARCH_ENABLED:
                     valid = canonical_children(session, version.id, {item["child_id"] for item in candidates})

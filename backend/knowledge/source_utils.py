@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from backend.knowledge.index_read_view import current_read_view
+
 
 def doc_to_source(item: Any, index: int) -> dict[str, Any]:
     """Normalize an expanded retrieval row (dict) into the API source shape."""
@@ -12,6 +14,7 @@ def doc_to_source(item: Any, index: int) -> dict[str, Any]:
         item = {"metadata": metadata, "content": content}
     metadata = item.get("metadata") or {}
     content = str(item.get("content") or "")
+    view = current_read_view()
     return {
         "index": index,
         "source": item.get("file_name") or item.get("source") or "",
@@ -38,6 +41,7 @@ def doc_to_source(item: Any, index: int) -> dict[str, Any]:
         "metadata": metadata,
         "content": content,
         "preview": content[:220],
+        **({"generation_id": view.version_id, "content_revision": view.content_revision} if view is not None else {}),
     }
 
 

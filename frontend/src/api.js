@@ -24,6 +24,12 @@ export async function fetchInfo() {
   return data;
 }
 
+export async function fetchConversationHistory(sessionId) {
+  const response = await fetch(`/conversations/${encodeURIComponent(sessionId)}/messages`);
+  if (!response.ok) throw new Error(`对话加载失败：${response.status}`);
+  return response.json();
+}
+
 export function clearMemory(sessionId) {
   return requestJson("/memory/clear", { session_id: sessionId });
 }

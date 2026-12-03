@@ -58,18 +58,36 @@ def _snapshot(client: httpx.Client) -> dict:
     }
 
 
-def capture(client: httpx.Client, mode: str, repeats: int) -> dict:
+def load_retrieval_cases(path: Path) -> list[tuple[str, str, list[str]]]:
+    cases = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        case = json.loads(line)
+        if case.get("history") or case.get("file_name") or case["expected_behavior"] == "clarify":
+            continue
+        expected = list(dict.fromkeys(item["file_name"] for item in case["evidence"]))
+        cases.append((case["category"], case["question"], expected))
+    if not cases or not any(expected for _, _, expected in cases):
+        raise ValueError("Case set must contain at least one answerable, unscoped retrieval question")
+    return cases
+
+
+def capture(
+    client: httpx.Client, mode: str, repeats: int, cases: list[tuple[str, str, list[str]]] | None = None,
+) -> dict:
+    cases = CASES if cases is None else cases
     before = _snapshot(client)
     expected_backend = "milvus+elasticsearch" if mode == "external" else "postgresql+pgvector"
     if before["backend"] != expected_backend:
         raise ValueError(f"Expected {expected_backend}; API reports {before['backend']}")
     report = {"mode": mode, "snapshot": before, "repeats": repeats, "endpoints": {}}
     for name, (path, top_k) in ENDPOINTS.items():
-        warmup = client.post(path, json={"query": CASES[0][1], "top_k": top_k})
+        warmup = client.post(path, json={"query": cases[0][1], "top_k": top_k})
         warmup.raise_for_status()
         rows = []
         for _ in range(repeats):
-            for category, question, expected in CASES:
+            for category, question, expected in cases:
                 started = time.perf_counter()
                 response = client.post(path, json={"query": question, "top_k": top_k})
                 latency = (time.perf_counter() - started) * 1000
@@ -143,6 +161,7 @@ def main() -> None:
     sample.add_argument("--base-url", default="http://127.0.0.1:8012")
     sample.add_argument("--mode", choices=("legacy", "external"), required=True)
     sample.add_argument("--repeats", type=int, choices=range(1, 11), default=2)
+    sample.add_argument("--cases-jsonl", type=Path, help="Use unscoped single-turn questions from the acceptance case file")
     sample.add_argument("--out", type=Path, required=True)
     diff = commands.add_parser("compare")
     diff.add_argument("baseline", type=Path)
@@ -151,8 +170,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.action == "capture":
+            cases = load_retrieval_cases(args.cases_jsonl) if args.cases_jsonl else None
             with httpx.Client(base_url=args.base_url, timeout=180) as client:
-                result = capture(client, args.mode, args.repeats)
+                result = capture(client, args.mode, args.repeats, cases)
         else:
             result = compare(
                 json.loads(args.baseline.read_text(encoding="utf-8")),

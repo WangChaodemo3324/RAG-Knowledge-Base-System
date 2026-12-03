@@ -41,6 +41,17 @@ class VersionError(RuntimeError):
     pass
 
 
+_INDEX_VERSION_LOCK_NAMESPACE = 987654322
+
+
+def lock_index_version_for_read(session: Session, version_id: int) -> None:
+    session.execute(select(func.pg_advisory_xact_lock_shared(_INDEX_VERSION_LOCK_NAMESPACE, version_id)))
+
+
+def lock_index_version_for_write(session: Session, version_id: int) -> None:
+    session.execute(select(func.pg_advisory_xact_lock(_INDEX_VERSION_LOCK_NAMESPACE, version_id)))
+
+
 # ---------------------------------------------------------------------------
 # Version lifecycle
 # ---------------------------------------------------------------------------
@@ -456,10 +467,8 @@ def expand_children_to_parents(
 
 
 def prune_retired_versions(session: Session, keep: int = 2) -> dict[str, Any]:
-    """Delete all but the most recent `keep` retired versions (CASCADE removes
-    their chunks/documents). The active version is never touched; in-flight
-    queries on a retired version could see their rows vanish, so callers should
-    only prune when no rebuild is running and keep >= 1."""
+    """Remove retired versions outside the retention window when no reader holds them."""
+    lock_index_tasks(session)
     retired = session.execute(
         select(IndexVersion)
         .where(IndexVersion.status == VERSION_STATUS_RETIRED)
@@ -467,11 +476,18 @@ def prune_retired_versions(session: Session, keep: int = 2) -> dict[str, Any]:
     ).scalars().all()
     to_remove = retired[max(keep, 0):]
     removed = []
+    pinned = []
     for version in to_remove:
+        locked = session.execute(
+            select(func.pg_try_advisory_xact_lock(_INDEX_VERSION_LOCK_NAMESPACE, version.id))
+        ).scalar()
+        if not locked:
+            pinned.append(version.name)
+            continue
         removed.append(version.name)
         session.delete(version)
     session.flush()
-    return {"removed": removed, "kept": [version.name for version in retired[:keep]]}
+    return {"removed": removed, "kept": [version.name for version in retired[:max(keep, 0)]] + pinned}
 
 
 def version_stats(session: Session, version_id: int) -> dict[str, Any]:

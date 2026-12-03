@@ -29,6 +29,7 @@ services:
 
   milvus:
     image: milvusdb/milvus:v2.6.4
+    restart: unless-stopped
     command: ["milvus", "run", "standalone"]
     environment:
       ETCD_ENDPOINTS: milvus-etcd:2379

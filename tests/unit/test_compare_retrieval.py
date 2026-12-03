@@ -1,5 +1,6 @@
 import json
 import math
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,6 +14,24 @@ def test_source_ranking_does_not_reward_multiple_chunks_from_same_document():
     )
     assert compare_retrieval.source_metrics(["other", "A"], ["A"], 5)[1] == 0.5
     assert compare_retrieval.source_metrics(["other"], ["A"], 5) == (0.0, 0.0, 0.0)
+
+
+def test_acceptance_questions_reference_real_sections_and_retrieval_selects_supported_cases():
+    project = Path(__file__).resolve().parents[2]
+    path = project / "tests" / "fixtures" / "rag_acceptance_cases.jsonl"
+    all_cases = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(all_cases) == len({case["id"] for case in all_cases}) == 40
+    for case in all_cases:
+        for evidence in case["evidence"]:
+            document = project / "resource data" / evidence["file_name"]
+            assert any(
+                line.lstrip("# ").strip() == evidence["section"]
+                for line in document.read_text(encoding="utf-8").splitlines() if line.startswith("#")
+            ), case["id"]
+    supported = compare_retrieval.load_retrieval_cases(path)
+    rejected_categories = {"scope", "follow_up", "clarify"}
+    assert len(supported) == 24
+    assert not rejected_categories.intersection(category for category, *_ in supported)
 
 
 def _capture(mode, monkeypatch, external_engine=None):

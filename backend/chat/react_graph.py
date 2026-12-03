@@ -76,14 +76,15 @@ class GraphAgentService(ReactAgentService):
         self._ensure_api_key()
         history = self.memory.format_history(session_id, context_window) if use_memory else ""
         max_steps = max(1, min(max_steps, 5))
-        state = self.workflow.invoke(
-            {
-                "question": question, "top_k": top_k, "max_steps": max_steps, "step": 0,
-                "history": history, "sources": [], "trace": [],
-                "private_context": self.features.extract(f"{question}\n{history}").has_private_internal_hint,
-            },
-            config={"recursion_limit": 2 * max_steps + 2},
-        )
+        with self.read_view():
+            state = self.workflow.invoke(
+                {
+                    "question": question, "top_k": top_k, "max_steps": max_steps, "step": 0,
+                    "history": history, "sources": [], "trace": [],
+                    "private_context": self.features.extract(f"{question}\n{history}").has_private_internal_hint,
+                },
+                config={"recursion_limit": 2 * max_steps + 2},
+            )
         return self._answer(
             question, history, state["sources"], state["trace"], reasoning, session_id, use_memory, context_window,
         )

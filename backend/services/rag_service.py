@@ -9,10 +9,20 @@ from typing import Any
 from starlette.concurrency import run_in_threadpool
 
 from backend.chat.orchestrator import ChatOrchestrator
-from backend.core.config import DATA_DIR, LANGGRAPH_ENABLED, REDIS_SESSION_TTL_SECONDS, REDIS_URL, get_deepseek_config
+from backend.core.config import (
+    CONVERSATION_ARCHIVE_ENABLED,
+    CONVERSATION_LEASE_SECONDS,
+    DATA_DIR,
+    LANGGRAPH_ENABLED,
+    REDIS_SESSION_TTL_SECONDS,
+    REDIS_URL,
+    get_deepseek_config,
+)
+from backend.knowledge.index_read_view import index_read_view
 from backend.knowledge.knowledge_base import KnowledgeBase
 from backend.knowledge.neo4j_graph import get_knowledge_graph
 from backend.services.agent_service import ReactAgentService
+from backend.services.conversation_archive import ArchivedMemory
 from backend.services.document_service import save_uploaded_document, save_uploaded_document_batch
 from backend.services.hybrid_search_service import HybridSearchService
 from backend.services.keyword_search_service import KeywordSearchService
@@ -30,13 +40,15 @@ class RagService:
     def __init__(self, data_dir: Path = DATA_DIR) -> None:
         self.config = get_deepseek_config()
         self.memory: ShortTermMemory
+        cache = None
         if REDIS_URL:
             from redis import Redis
 
-            self.memory = RedisShortTermMemory(
-                Redis.from_url(REDIS_URL, socket_connect_timeout=3, socket_timeout=3),
-                ttl_seconds=REDIS_SESSION_TTL_SECONDS,
-            )
+            cache = Redis.from_url(REDIS_URL, socket_connect_timeout=3, socket_timeout=3)
+        if CONVERSATION_ARCHIVE_ENABLED:
+            self.memory = ArchivedMemory(cache, REDIS_SESSION_TTL_SECONDS, lease_seconds=CONVERSATION_LEASE_SECONDS)
+        elif cache is not None:
+            self.memory = RedisShortTermMemory(cache, ttl_seconds=REDIS_SESSION_TTL_SECONDS)
         else:
             self.memory = ShortTermMemory()
         self.knowledge_base = KnowledgeBase(data_dir)
@@ -54,6 +66,7 @@ class RagService:
             self.rerank_service,
             self.web_search_tool,
         )
+        self.qa.read_view = index_read_view
         agent_class = ReactAgentService
         if LANGGRAPH_ENABLED:
             from backend.chat.knowledge_graph import KnowledgeQueryWorkflow
@@ -63,28 +76,32 @@ class RagService:
             self.qa.query_workflow = KnowledgeQueryWorkflow(
                 self.config, self.qa.retrieve_sources, graph.search if graph else None,
             )
+            self.qa.query_workflow.read_view = index_read_view
             agent_class = GraphAgentService
         self.agent = agent_class(self.config, self.knowledge_base, self.memory, self.web_search_tool)
+        self.agent.read_view = index_read_view
         self.chat_orchestrator = ChatOrchestrator(self.qa, self.agent, self.answer_route_service)
         # best-effort background warmup so the first rerank query is not cold
         threading.Thread(target=self._warmup_rerank, name="rerank-warmup", daemon=True).start()
 
     def _warmup_rerank(self) -> None:
         with contextlib.suppress(Exception):  # warmup must never break startup
-            self.rerank_service._model()
+            self.rerank_service.warmup()
 
     # ------------------------------------------------------------------
     # Retrieval
     # ------------------------------------------------------------------
 
     def search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-        return self.knowledge_base.search(query, top_k)
+        with index_read_view():
+            return self.knowledge_base.search(query, top_k)
 
     def keyword_search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-        candidates = self.knowledge_base.external_keyword_candidates(query, top_k)
-        if candidates is None:
-            return self.keyword_search_service.search(query, top_k)
-        return [{**item, "rank": rank} for rank, item in enumerate(candidates, 1)]
+        with index_read_view():
+            candidates = self.knowledge_base.external_keyword_candidates(query, top_k)
+            if candidates is None:
+                return self.keyword_search_service.search(query, top_k)
+            return [{**item, "rank": rank} for rank, item in enumerate(candidates, 1)]
 
     def hybrid_search(
         self,
@@ -94,7 +111,8 @@ class RagService:
         keyword_top_k: int = 10,
         rrf_k: int = 60,
     ) -> list[dict[str, Any]]:
-        return self.hybrid_search_service.search(query, top_k, vector_top_k, keyword_top_k, rrf_k)
+        with index_read_view():
+            return self.hybrid_search_service.search(query, top_k, vector_top_k, keyword_top_k, rrf_k)
 
     def rerank_search(
         self,
@@ -301,7 +319,8 @@ class RagService:
                 "deepseek_base_url": self.config["base_url"],
                 "has_api_key": bool(self.config["api_key"]),
                 "web_search": self.web_search_tool.info(),
-                "memory": "redis" if REDIS_URL else "in_memory_short_term",
+                "memory": "postgresql_archive" if CONVERSATION_ARCHIVE_ENABLED else
+                ("redis" if REDIS_URL else "in_memory_short_term"),
                 "keyword_search": self.keyword_search_service.info(),
                 "rerank": self.rerank_service.info(),
             }

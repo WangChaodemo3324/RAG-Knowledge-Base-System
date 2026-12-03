@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from datetime import date
 from typing import Any
 
@@ -33,6 +34,7 @@ class QAService:
         self.rerank = rerank
         self.web_search_tool = web_search_tool or WebSearchTool()
         self.query_workflow = None
+        self.read_view = nullcontext
 
     def _ensure_api_key(self) -> None:
         if not self.config["api_key"]:
@@ -59,7 +61,8 @@ class QAService:
         retrieval_mode: str = "hybrid_rerank",
         file_name: str = "",
     ) -> list[dict[str, Any]]:
-        return self._retrieve_sources(search_query, top_k, retrieval_mode, file_name=file_name)
+        with self.read_view():
+            return self._retrieve_sources(search_query, top_k, retrieval_mode, file_name=file_name)
 
     def _hybrid_rerank_sources(self, search_query: str, top_k: int, file_name: str = "") -> list[dict[str, Any]]:
         if self.hybrid_search is None or self.rerank is None:
@@ -81,10 +84,22 @@ class QAService:
     def _question_sources(
         self, question: str, history: str, top_k: int, retrieval_mode: str, file_name: str,
     ) -> list[dict[str, Any]]:
-        if self.query_workflow is not None:
-            return self.query_workflow.search(question, history, top_k, retrieval_mode, file_name)
         search_query = f"{history}\n当前问题：{question}" if history else question
-        return self._retrieve_sources(search_query, top_k, retrieval_mode, file_name)
+        return self.retrieve_sources(search_query, top_k, retrieval_mode, file_name)
+
+    def clarify_query(self, question: str, clarification: str, session_id: str, use_memory: bool) -> dict[str, Any]:
+        if use_memory:
+            self.memory.add_turn(session_id, question, clarification, "clarify")
+        return {
+            "question": question,
+            "answer": clarification,
+            "model": self.config["model"],
+            "session_id": session_id,
+            "use_memory": use_memory,
+            "memory_turns": self.memory.count(session_id),
+            "sources": [],
+            "needs_clarification": True,
+        }
 
     def chat(
         self,
@@ -97,6 +112,7 @@ class QAService:
         context_window: int = 4,
         file_name: str = "",
         precomputed_sources: list[dict[str, Any]] | None = None,
+        retrieval_incomplete: bool = False,
     ) -> dict[str, Any]:
         self._ensure_api_key()
 
@@ -105,6 +121,12 @@ class QAService:
             # orchestrator already retrieved (evidence check) — reuse instead of
             # running embedding + RRF + rerank a second time
             sources = precomputed_sources
+        elif self.query_workflow is not None:
+            result = self.query_workflow.search(question, history, top_k, retrieval_mode, file_name)
+            if result.clarification:
+                return self.clarify_query(question, result.clarification, session_id, use_memory)
+            sources = result.sources
+            retrieval_incomplete = result.incomplete
         else:
             sources = self._question_sources(question, history, top_k, retrieval_mode, file_name)
         sources, context = assemble_evidence(sources)
@@ -114,6 +136,8 @@ class QAService:
             if reasoning
             else ""
         )
+        if retrieval_incomplete:
+            reasoning_instruction += "部分子问题检索失败。请仅回答已有证据支持的部分，并说明哪些目标缺少证据。"
         response = llm.invoke(
             [
                 SystemMessage(
@@ -143,6 +167,7 @@ class QAService:
             "context_window": context_window,
             "memory_turns": self.memory.count(session_id),
             "sources": sources,
+            **({"retrieval_incomplete": True} if retrieval_incomplete else {}),
         }
 
     def chat_stream(
@@ -166,8 +191,19 @@ class QAService:
         self._ensure_api_key()
 
         history = self.memory.format_history(session_id, context_window) if use_memory else ""
+        retrieval_incomplete = False
         if precomputed_sources is not None:
             sources = precomputed_sources
+        elif self.query_workflow is not None:
+            result = self.query_workflow.search(question, history, top_k, retrieval_mode, file_name)
+            if result.clarification:
+                yield {"type": "sources", "sources": [], "model": self.config["model"], "file_name": file_name}
+                yield {"type": "token", "text": result.clarification}
+                response = self.clarify_query(question, result.clarification, session_id, use_memory)
+                yield {"type": "done", "completed": True, "sources_count": 0, **response}
+                return
+            sources = result.sources
+            retrieval_incomplete = result.incomplete
         else:
             sources = self._question_sources(question, history, top_k, retrieval_mode, file_name)
         sources, context = assemble_evidence(sources)
@@ -177,6 +213,8 @@ class QAService:
             if reasoning
             else ""
         )
+        if retrieval_incomplete:
+            reasoning_instruction += "部分子问题检索失败。请仅回答已有证据支持的部分，并说明哪些目标缺少证据。"
 
         yield {"type": "sources", "sources": sources, "model": self.config["model"], "file_name": file_name}
 
@@ -226,6 +264,7 @@ class QAService:
                     "answer": answer,
                     "memory_turns": self.memory.count(session_id),
                     "sources_count": len(sources),
+                    **({"retrieval_incomplete": True} if retrieval_incomplete else {}),
                 }
 
     def web_search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:

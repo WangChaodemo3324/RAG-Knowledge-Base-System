@@ -11,6 +11,7 @@ from backend.core.config import NEO4J_URI
 from backend.db import session_scope
 from backend.db.models import ChildChunk, DocumentRecord, ParentChunk
 from backend.indexing import pg_store
+from backend.knowledge.index_read_view import require_search_version
 from backend.knowledge.source_utils import doc_to_source
 
 _MANUAL = "XX-200智能网关产品手册.pdf"
@@ -107,7 +108,7 @@ class Neo4jKnowledgeGraph:
             return []
         with session_scope() as session:
             session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            active = pg_store.require_active_version(session)
+            active = require_search_version(session)
             facts, _, _ = self.driver.execute_query(
                 Query(_SEARCH, timeout=8), generation_id=active.id, file_name=file_name, symptoms=symptoms,
                 database_=self.database, routing_="r",

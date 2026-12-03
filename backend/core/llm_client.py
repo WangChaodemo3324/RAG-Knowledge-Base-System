@@ -5,11 +5,11 @@ from typing import Any
 from langchain_openai import ChatOpenAI
 
 
-def build_llm(config: dict[str, str], reasoning: bool, timeout: int) -> ChatOpenAI:
+def build_llm(config: dict[str, str], reasoning: bool, timeout: int, *, max_retries: int = 2) -> ChatOpenAI:
     llm_args: dict[str, Any] = {
         "model": config["model"],
         "timeout": timeout,
-        "max_retries": 2,
+        "max_retries": max_retries,
         "api_key": config["api_key"],
         "base_url": config["base_url"],
         "extra_body": {

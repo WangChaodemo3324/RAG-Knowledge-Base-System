@@ -5,11 +5,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
+from anyio import CancelScope
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from backend.core import metrics as app_metrics
 from backend.core.auth import require_admin
@@ -26,6 +28,8 @@ from backend.schemas import (
     RerankSearchRequest,
     SearchRequest,
 )
+from backend.services.conversation_archive import ArchivedMemory, ConversationConflict, InvalidConversationId, conversation_uuid
+from backend.services.conversation_requests import archive_response, archive_stream, replay_stream, start_request
 from backend.services.document_ingest import job_status, queue_upload, retry_failed_job
 from backend.services.document_service import DocumentUploadError
 from backend.services.rag_service import get_rag_service
@@ -386,22 +390,29 @@ def rerank_search(payload: RerankSearchRequest) -> dict[str, Any]:
 def chat(payload: ChatRequest) -> dict[str, Any]:
     service = get_rag_service()
     try:
-        return service.chat(
-            payload.question,
-            payload.top_k,
-            payload.query_mode,
-            payload.retrieval_mode,
-            payload.reasoning,
-            payload.session_id,
-            payload.use_memory,
-            payload.context_window,
-            payload.document_id,
-            payload.file_name,
+        return archive_response(
+            getattr(service, "memory", None), payload, "chat", lambda p: service.chat(
+                p.question, p.top_k, p.query_mode, p.retrieval_mode, p.reasoning, p.session_id,
+                p.use_memory, p.context_window, p.document_id, p.file_name,
+            ),
         )
+    except (ConversationConflict, InvalidConversationId) as exc:
+        raise _conversation_error(exc) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail="大模型调用失败") from exc
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                with CancelScope(shield=True):
+                    await close()
 
 
 @app.post("/chat/stream")
@@ -414,19 +425,24 @@ def chat_stream(payload: ChatRequest) -> StreamingResponse:
     import json as _json
 
     service = get_rag_service()
+    memory = getattr(service, "memory", None)
+    try:
+        payload, claim = start_request(memory, payload, "chat")
+    except (ConversationConflict, InvalidConversationId) as exc:
+        raise _conversation_error(exc) from exc
+    if claim is not None and claim.response is not None:
+        events = replay_stream(claim.response)
+    else:
+        events = service.chat_stream(
+            payload.question, payload.top_k, payload.retrieval_mode, payload.reasoning,
+            payload.session_id, payload.use_memory, payload.context_window, payload.file_name or payload.document_id,
+        )
+        if claim is not None:
+            events = archive_stream(memory, claim, payload.question, events)
 
-    def event_stream():
+    async def event_stream():
         try:
-            for event in service.chat_stream(
-                payload.question,
-                payload.top_k,
-                payload.retrieval_mode,
-                payload.reasoning,
-                payload.session_id,
-                payload.use_memory,
-                payload.context_window,
-                payload.file_name,
-            ):
+            async for event in iterate_in_threadpool(events):
                 yield f"data: {_json.dumps(event, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
         except GeneratorExit:
@@ -434,12 +450,37 @@ def chat_stream(payload: ChatRequest) -> StreamingResponse:
         except Exception:
             logger.exception("chat_stream endpoint failed")
             yield f"data: {_json.dumps({'type': 'error', 'detail': '流式服务异常'})}\n\n"
+        finally:
+            close = getattr(events, "close", None)
+            if close is not None:
+                with CancelScope(shield=True):
+                    await run_in_threadpool(close)
 
-    return StreamingResponse(
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"}
+    if claim is not None:
+        headers.update({"X-Conversation-ID": claim.conversation_id, "X-Chat-Request-ID": claim.request_id})
+    return ClosingStreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        headers=headers,
     )
+
+
+def _conversation_error(error: ConversationConflict | InvalidConversationId) -> HTTPException:
+    return HTTPException(status_code=409 if isinstance(error, ConversationConflict) else 400, detail=str(error))
+
+
+@app.get("/conversations/{session_id}/messages")
+def conversation_messages(
+    session_id: str, before: int | None = Query(None, gt=0), limit: int = Query(40, ge=1, le=100),
+) -> dict[str, Any]:
+    memory = getattr(get_rag_service(), "memory", None)
+    if not isinstance(memory, ArchivedMemory):
+        raise HTTPException(status_code=404, detail="对话归档未启用")
+    try:
+        return memory.history(conversation_uuid(session_id), before, limit)
+    except InvalidConversationId as exc:
+        raise _conversation_error(exc) from exc
 
 
 @app.post("/web-search")
@@ -467,14 +508,13 @@ def web_search(payload: SearchRequest) -> dict[str, Any]:
 def web_chat(payload: ChatRequest) -> dict[str, Any]:
     service = get_rag_service()
     try:
-        return service.web_chat(
-            payload.question,
-            payload.top_k,
-            payload.reasoning,
-            payload.session_id,
-            payload.use_memory,
-            payload.context_window,
+        return archive_response(
+            getattr(service, "memory", None), payload, "web", lambda p: service.web_chat(
+                p.question, p.top_k, p.reasoning, p.session_id, p.use_memory, p.context_window,
+            ),
         )
+    except (ConversationConflict, InvalidConversationId) as exc:
+        raise _conversation_error(exc) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -485,14 +525,13 @@ def web_chat(payload: ChatRequest) -> dict[str, Any]:
 def agent_chat(payload: ChatRequest) -> dict[str, Any]:
     service = get_rag_service()
     try:
-        return service.react_chat(
-            payload.question,
-            payload.top_k,
-            payload.reasoning,
-            payload.session_id,
-            payload.use_memory,
-            payload.context_window,
+        return archive_response(
+            getattr(service, "memory", None), payload, "agent", lambda p: service.react_chat(
+                p.question, p.top_k, p.reasoning, p.session_id, p.use_memory, p.context_window,
+            ),
         )
+    except (ConversationConflict, InvalidConversationId) as exc:
+        raise _conversation_error(exc) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

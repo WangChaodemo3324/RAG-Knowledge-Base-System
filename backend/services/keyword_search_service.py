@@ -10,6 +10,7 @@ from rank_bm25 import BM25Okapi
 
 from backend.db import session_scope
 from backend.indexing import pg_store
+from backend.knowledge.index_read_view import current_read_view, require_search_version
 
 _SIGNATURE_CHECK_TTL_SECONDS = 1.5
 
@@ -32,8 +33,8 @@ class KeywordSearchService:
         self._last_check: float = 0.0
 
     def search(self, query: str, top_k: int = 5, file_name: str = "") -> list[dict[str, Any]]:
-        self.ensure_loaded()
         with self._lock:
+            self.ensure_loaded()
             if not self.bm25 or not self.children:
                 return []
 
@@ -78,13 +79,17 @@ class KeywordSearchService:
 
     def ensure_loaded(self) -> None:
         with self._lock:
-            if time.monotonic() - self._last_check < _SIGNATURE_CHECK_TTL_SECONDS:
+            view = current_read_view()
+            signature = self._version_id, self._content_revision
+            if view is not None and signature == (view.version_id, view.content_revision):
+                return
+            if view is None and time.monotonic() - self._last_check < _SIGNATURE_CHECK_TTL_SECONDS:
                 return
             with session_scope() as session:
                 session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-                active = pg_store.get_active_version(session)
+                active = require_search_version(session) if view is not None else pg_store.get_active_version(session)
                 version_id, revision = (active.id, active.content_revision) if active else (None, 0)
-                if (version_id, revision) == (self._version_id, self._content_revision):
+                if (version_id, revision) == signature:
                     self._last_check = time.monotonic()
                     return
                 corpus = pg_store.load_children_for_bm25(session, version_id) if version_id is not None else []
@@ -94,7 +99,7 @@ class KeywordSearchService:
             self._version_id = version_id
             self._content_revision = revision
             self._child_count = len(corpus)
-            self._last_check = time.monotonic()
+            self._last_check = time.monotonic() if view is None else 0
 
     def tokenize(self, text: str) -> list[str]:
         tokens = jieba.lcut(str(text), cut_all=False)
